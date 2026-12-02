@@ -7,6 +7,7 @@ import pickle
 import shutil
 
 import numpy as np
+import pyarrow as pa
 import pytest
 from datasets import Dataset
 from huggingface_hub import try_to_load_from_cache
@@ -63,7 +64,7 @@ def test_hf_backend_is_passthrough():
     assert resolve_tokenizer_backend(sentinel, "hf") is sentinel
 
 
-def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_path):
+def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_path, monkeypatch):
     pytest.importorskip("gigatoken")
     revision = PINNED_REVISIONS[MISTRAL3_119B_MOE]
     hf_tokenizer = load_cached_tokenizer(MISTRAL3_119B_MOE, revision=revision)
@@ -71,6 +72,11 @@ def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_p
         cached = try_to_load_from_cache(MISTRAL3_119B_MOE, name, revision=revision)
         assert isinstance(cached, str)
         shutil.copyfile(cached, tmp_path / name)
+    tekken = tmp_path / "tekken.json"
+    tekken.touch()
+    monkeypatch.setattr(tb, "is_mistral_common_available", lambda: True)
+    assert load_file_document_tokenizer(str(tmp_path)) is None
+    monkeypatch.setattr(tb, "is_mistral_common_available", lambda: False)
 
     tokenizer = load_file_document_tokenizer(str(tmp_path))
     assert tokenizer is not None
@@ -82,6 +88,8 @@ def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_p
         hf_tokenizer(text, add_special_tokens=False)["input_ids"][:3] + [hf_tokenizer.eos_token_id] for text in texts
     ]
     assert actual.to_pylist() == expected
+    clipped = tokenizer.encode_document_ids(pa.array(texts[:2] + [""]), 3, None, parallel=False)
+    assert clipped.to_pylist() == [ids[:-1] for ids in expected[:2]]
     empty_documents = tokenizer.encode_document_ids(texts, 0, None, parallel=False, keep_empty=True)
     assert empty_documents.to_pylist() == [[] for _ in texts]
 

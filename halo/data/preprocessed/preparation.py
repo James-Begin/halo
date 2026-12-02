@@ -199,6 +199,9 @@ def _promote_arrow_shard(source: str, target: str) -> None:
         same_attributes = False
     if same_attributes:
         os.chmod(source, stat.S_IMODE(target_info.st_mode))
+        # This placeholder lives in the unpublished staging tree. Installing into an empty slot avoids the
+        # synchronous data writeback some filesystems trigger when rename replaces an existing file.
+        os.unlink(target)
         os.replace(source, target)
     else:
         shutil.copyfile(source, target)

@@ -6,8 +6,10 @@ import os
 import tempfile
 from collections import deque
 from collections.abc import Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from itertools import chain, islice
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -31,14 +33,19 @@ from halo.model_loading.tokenizer_backend import (
 )
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
 
-# Ordered reads can wait on a long document while other workers finish their batches.
-_ENCODE_WINDOWS = 3
+# Additional threads contend with the serial Parquet decoder and Arrow writer on the same pipeline.
+_MAX_STREAM_WORKERS = 8
+# Decode and encode multiple packing units together to amortize the Rust/Arrow call overhead.
+_PACK_UNITS_PER_READ = 2
+_READ_BATCH_ROWS = _PACK_UNITS_PER_READ * PACK_BATCH_ROWS
 
 
 @dataclass(frozen=True)
 class ParquetTextSource:
     path: str
     column_names: list[str]
+    reader: pq.ParquetFile | None = None
+    batches: Iterator[pa.RecordBatch] | None = None
 
 
 def find_parquet_text_source(
@@ -64,6 +71,31 @@ def find_parquet_text_source(
     if not (pa.types.is_string(dtype) or pa.types.is_large_string(dtype)):
         return None
     return ParquetTextSource(key, schema.names)
+
+
+def _drain(batches: deque[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
+    while batches:
+        yield batches.popleft()
+
+
+def _stream_workers(config: PreprocessingConfig) -> int:
+    return max(1, min(resolve_map_num_proc(config.num_proc), _MAX_STREAM_WORKERS))
+
+
+@contextmanager
+def prefetch_parquet_text(
+    source: ParquetTextSource, config: PreprocessingConfig
+) -> Iterator[Future[ParquetTextSource]]:
+    """Start decoding one worker window during tokenizer setup, retaining the same reader for the rest."""
+    with pq.ParquetFile(source.path, memory_map=True) as reader, ThreadPoolExecutor(max_workers=1) as pool:
+        batches = reader.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[config.text_field], use_threads=False)
+
+        # A deque releases each prefetched batch as the ordered encoder consumes it.
+        def read_window() -> ParquetTextSource:
+            first = deque(islice(batches, _stream_workers(config)))
+            return ParquetTextSource(source.path, source.column_names, reader, chain(_drain(first), batches))
+
+        yield pool.submit(read_window)
 
 
 def _ordered_batches(pool: ThreadPoolExecutor, fn, batches: Iterable, limit: int) -> Iterator:
@@ -123,18 +155,23 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
         encode = functools.partial(_encode_batch, encoder, eos_id, cap=None, keep_empty=False)
         pack = functools.partial(pack_document_batch, seq_length=config.max_length, strategy=config.packing_strategy)
     schema = pa.schema([(name, pa.list_(pa.int32())) for name in ("input_ids", "seq_lengths")])
-    with pq.ParquetFile(source.path, memory_map=True) as parquet:
+    reader = nullcontext(source.reader) if source.reader is not None else pq.ParquetFile(source.path, memory_map=True)
+    with reader as parquet:
         count = parquet.metadata.num_rows
-        workers = max(1, min(resolve_map_num_proc(config.num_proc), (count + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS))
-        batches = parquet.iter_batches(batch_size=PACK_BATCH_ROWS, columns=[config.text_field], use_threads=False)
+        workers = max(1, min(_stream_workers(config), (count + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS))
+        batches = source.batches
+        if batches is None:
+            batches = parquet.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[config.text_field], use_threads=False)
         kept = 0
 
         def units(pool):
             nonlocal kept
-            for unit in _pack_units(_ordered_batches(pool, encode, batches, workers * _ENCODE_WINDOWS)):
+            encoded = _ordered_batches(pool, encode, batches, max(1, workers // _PACK_UNITS_PER_READ))
+            for unit in _pack_units(encoded):
                 kept += len(unit)
                 yield unit
 
+        # A buffered Python file coalesces the IPC writer's small writes.
         with (
             tempfile.NamedTemporaryFile(dir=ensure_cache_dir(), suffix=".arrow", delete=False) as file,
             pa.ipc.new_stream(file, schema) as writer,

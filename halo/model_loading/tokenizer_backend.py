@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
+from transformers.utils import is_mistral_common_available
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
@@ -69,16 +71,28 @@ def _encode_gigatoken_documents(
     if isinstance(texts, pa.Array):
         texts = ak.from_arrow(texts.cast(pa.large_string()))
     rows = native.encode_batch(texts, parallel=parallel)
-    if cap is not None:
+    if eos_id is not None and cap is not None:
         rows = rows[:, :cap]
     if eos_id is not None:
         rows = ak.concatenate([rows, np.full((len(rows), 1), eos_id, dtype=np.uint32)], axis=1)
-    elif not keep_empty:
-        rows = rows[ak.num(rows, axis=1) != 0]
+    elif cap is not None and cap < 0:
+        rows = rows[:, :cap]
     arrow = ak.to_arrow(rows, list_to32=True, extensionarray=False)
+    if eos_id is None and (cap is not None or not keep_empty):
+        lengths = pc.list_value_length(arrow)
+        if cap is not None and cap >= 0 and pc.any(pc.greater(lengths, cap)).as_py():
+            arrow = (
+                pc.list_slice(arrow, 0, cap)
+                if cap
+                else pa.ListArray.from_arrays(np.zeros(len(arrow) + 1, dtype=np.int32), arrow.values.slice(0, 0))
+            )
+            lengths = pc.list_value_length(arrow)
+        if not keep_empty and pc.any(pc.equal(lengths, 0)).as_py():
+            arrow = pc.filter(arrow, pc.greater(lengths, 0))
     int32_max = np.iinfo(np.int32).max
     if (
-        arrow.values.type == pa.uint32()
+        pa.types.is_list(arrow.type)
+        and arrow.values.type == pa.uint32()
         and native.vocab_size <= int32_max
         and (eos_id is None or 0 <= eos_id <= int32_max)
     ):
@@ -147,7 +161,9 @@ def load_file_document_tokenizer(directory: str) -> GigatokenDocumentTokenizer |
         gigatoken is None
         or not model_file.is_file()
         or not config_file.is_file()
-        or any((path / name).exists() for name in ("added_tokens.json", "special_tokens_map.json", "tekken.json"))
+        or any((path / name).exists() for name in ("added_tokens.json", "special_tokens_map.json"))
+        # Transformers only considers Tekken when its optional backend is available.
+        or (is_mistral_common_available() and (path / "tekken.json").exists())
     ):
         return None
     settings = json.loads(config_file.read_text(encoding="utf-8"))
