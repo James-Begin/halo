@@ -166,7 +166,9 @@ def _encode_document_ids(
         backend.encode_special_tokens = tokenizer.split_special_tokens
         encoded = (result.ids for result in backend.encode_batch_fast(valid, add_special_tokens=False))
     elif valid and getattr(tokenizer, "is_fast", False):
-        encoded = tokenizer(valid, add_special_tokens=False, truncation=False, return_attention_mask=False)["input_ids"]
+        encoded = tokenizer(valid, add_special_tokens=False, truncation=False, return_attention_mask=False)[
+            "input_ids"
+        ]
     else:
         encoded = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in valid]
     input_ids = []

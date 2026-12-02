@@ -15,7 +15,9 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Halo reads the text column from local Parquet in bounded batches. Gigatoken encodes documents in parallel and
+passes Arrow token arrays to Halo's packer. The packer consumes documents in source order and writes packed
+Arrow batches as they complete. This avoids materializing the full tokenized corpus before packing.
 
 ## Result
 
@@ -25,7 +27,7 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+HALO_RAW_TEXT_GIGATOKEN=1 python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16
 ```
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
@@ -36,7 +38,7 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Streaming applies to packed raw text from a single local Parquet file with no test split.
 
 ## Acknowledgment
 
