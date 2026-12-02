@@ -6,10 +6,11 @@ import os
 import tempfile
 from collections import deque
 from collections.abc import Iterable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from itertools import chain, islice
+from queue import SimpleQueue
+from threading import Event, Semaphore
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -73,10 +74,33 @@ def find_parquet_text_source(
     return ParquetTextSource(key, schema.names)
 
 
-def _drain(batches: deque[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
-    while batches:
-        yield batches.popleft()
+def _read_parquet_batches(
+    batches: Iterator[pa.RecordBatch],
+    queue: SimpleQueue[pa.RecordBatch | BaseException | None],
+    slots: Semaphore,
+    done: Event,
+) -> None:
+    try:
+        while True:
+            slots.acquire()
+            if done.is_set():
+                return
+            batch = next(batches, None)
+            queue.put(batch)
+            if batch is None:
+                return
+    except BaseException as exc:
+        queue.put(exc)
 
+
+def _prefetched_batches(
+    queue: SimpleQueue[pa.RecordBatch | BaseException | None], slots: Semaphore
+) -> Iterator[pa.RecordBatch]:
+    while (batch := queue.get()) is not None:
+        if isinstance(batch, BaseException):
+            raise batch
+        slots.release()
+        yield batch
 
 def _stream_workers(config: PreprocessingConfig) -> int:
     return max(1, min(resolve_map_num_proc(config.num_proc), _MAX_STREAM_WORKERS))
@@ -85,17 +109,20 @@ def _stream_workers(config: PreprocessingConfig) -> int:
 @contextmanager
 def prefetch_parquet_text(
     source: ParquetTextSource, config: PreprocessingConfig
-) -> Iterator[Future[ParquetTextSource]]:
-    """Start decoding one worker window during tokenizer setup, retaining the same reader for the rest."""
+) -> Iterator[ParquetTextSource]:
+    """Keep one bounded read window ahead, including during tokenizer setup."""
     with pq.ParquetFile(source.path, memory_map=True) as reader, ThreadPoolExecutor(max_workers=1) as pool:
         batches = reader.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[config.text_field], use_threads=False)
-
-        # A deque releases each prefetched batch as the ordered encoder consumes it.
-        def read_window() -> ParquetTextSource:
-            first = deque(islice(batches, _stream_workers(config)))
-            return ParquetTextSource(source.path, source.column_names, reader, chain(_drain(first), batches))
-
-        yield pool.submit(read_window)
+        queue: SimpleQueue[pa.RecordBatch | BaseException | None] = SimpleQueue()
+        slots = Semaphore(_stream_workers(config))
+        done = Event()
+        task = pool.submit(_read_parquet_batches, batches, queue, slots, done)
+        try:
+            yield ParquetTextSource(source.path, source.column_names, reader, _prefetched_batches(queue, slots))
+        finally:
+            done.set()
+            slots.release()
+            task.result()
 
 
 def _ordered_batches(pool: ThreadPoolExecutor, fn, batches: Iterable, limit: int) -> Iterator:

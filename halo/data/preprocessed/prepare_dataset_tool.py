@@ -370,7 +370,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 tokenizer_or_processor = load_file_document_tokenizer(config.model_name_or_path)
             if tokenizer_or_processor is None:
                 tokenizer_or_processor = load_tokenizer(config)
-            dataset = {"train": prefetched.result()}
+            dataset = {"train": prefetched}
         else:
             # Join the source loader before starting any map workers.
             with ThreadPoolExecutor(max_workers=1) as pool:

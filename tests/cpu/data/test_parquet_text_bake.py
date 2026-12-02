@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 from datasets import load_from_disk
 
+from halo.data.preprocessed import prepare_dataset_tool
 from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
 from halo.data.preprocessed.parquet_text import find_parquet_text_source
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
@@ -134,6 +135,29 @@ def test_stream_selection_preserves_validation_and_split_semantics(tmp_path, mon
         run_dataset_preparation(PrepareDatasetArguments(input=str(path), output=str(tmp_path / "out")), config)
     pq.write_table(pa.table({"text": [b"not a text feature"]}), path)
     assert find_parquet_text_source(str(path), config, None) is None
+
+
+def test_prefetch_stops_when_tokenizer_load_fails(tmp_path, monkeypatch, model_dir):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    path = tmp_path / "input.parquet"
+    pq.write_table(pa.table({"text": ["example"] * 3000}), path)
+
+    def unreadable(_config):
+        raise OSError("tokenizer could not be loaded")
+
+    monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", unreadable)
+    dest = tmp_path / "out"
+    config = PreprocessingConfig(
+        model_name_or_path=model_dir,
+        mode="text",
+        pack_sequences=True,
+        tokenizer_backend="gigatoken",
+        trust_remote_code=True,
+        num_proc=1,
+    )
+    with pytest.raises(OSError, match="tokenizer could not be loaded"):
+        run_dataset_preparation(PrepareDatasetArguments(input=str(path), output=str(dest)), config)
+    assert not dest.exists()
 
 
 if __name__ == "__main__":
