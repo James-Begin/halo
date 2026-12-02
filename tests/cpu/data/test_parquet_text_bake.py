@@ -92,3 +92,7 @@ def test_stream_selection_preserves_validation_and_split_semantics(tmp_path, mon
         run_dataset_preparation(PrepareDatasetArguments(input=str(path), output=str(tmp_path / "out")), config)
     pq.write_table(pa.table({"text": [b"not a text feature"]}), path)
     assert find_parquet_text_source(str(path), config, None) is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
