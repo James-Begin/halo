@@ -275,6 +275,11 @@ copies, plus the baked dataset for an S3 or Hub output. The directory is named a
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 
+A packed Gigatoken bake of a local Parquet string column with no requested test split streams that column
+directly. Encoding and packing share a bounded worker pool; rejected documents are removed before counting
+packing boundaries. Only the packed rows pass through scratch. An input that needs feature decoding or a
+random train/test split uses the dataset loader as before.
+
 For scratch maps and packing on `fork`, workers inherit the tokenizer and input tables. On other process
 start methods the callable is serialized once per map, not once per worker task.
 

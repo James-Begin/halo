@@ -62,11 +62,16 @@ class GigatokenTokenizerProxy:
             self._load_encoder()
         return self._compat(text, **kwargs)
 
-    def encode_document_ids(self, texts: list[str], cap: int | None, eos_id: int | None) -> pa.ListArray:
+    def encode_document_ids(
+        self, texts: list[str] | pa.Array, cap: int | None, eos_id: int | None, *, parallel: bool | None = None
+    ) -> pa.ListArray:
         """Unpadded document IDs in Arrow, truncated on the right before EOS; zero-token rows are dropped."""
         if self._native is None:
             self._load_encoder()
-        rows = self._native.encode_batch(texts)
+        if isinstance(texts, pa.Array):
+            # Gigatoken accepts a UTF-8 buffer with 64-bit offsets. The text bytes need no Python strings.
+            texts = ak.from_arrow(texts.cast(pa.large_string()))
+        rows = self._native.encode_batch(texts, parallel=parallel)
         if cap is not None:
             rows = rows[:, :cap]
         if eos_id is not None:

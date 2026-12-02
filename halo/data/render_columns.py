@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
+from typing import Protocol
 
 from datasets import Dataset, DatasetDict
 
@@ -12,12 +13,17 @@ from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.runtime.consensus import barrier_on_exit
 
 
-def _rendered_splits(dataset: DatasetDict) -> list[str]:
+class _ColumnSource(Protocol):
+    @property
+    def column_names(self) -> list[str]: ...
+
+
+def _rendered_splits(dataset: Mapping[str, _ColumnSource]) -> list[str]:
     """``train`` and its held-out split, a lone ``validation`` included."""
     return [split for split in ("train", eval_split_name(dataset)) if split in dataset]
 
 
-def missing_render_column_splits(dataset: DatasetDict, column: str) -> list[str]:
+def missing_render_column_splits(dataset: Mapping[str, _ColumnSource], column: str) -> list[str]:
     """An extra split a source carries is never rendered, so its schema is no contract."""
     return sorted(split for split in _rendered_splits(dataset) if column not in dataset[split].column_names)
 
@@ -36,7 +42,7 @@ def resolve_declared_render_columns(
     }
 
 
-def reject_missing_render_column(dataset: DatasetDict, path: str, knob: str, column: str) -> None:
+def reject_missing_render_column(dataset: Mapping[str, _ColumnSource], path: str, knob: str, column: str) -> None:
     """Refuse a declared render column a raw dataset lacks: a typo otherwise surfaces as a map worker's bare
     ``KeyError`` after the model load, or, for an optional template column, not at all."""
     missing = missing_render_column_splits(dataset, column)

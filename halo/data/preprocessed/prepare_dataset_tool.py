@@ -22,6 +22,7 @@ from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.parquet_text import ParquetTextSource, find_parquet_text_source
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
@@ -146,7 +147,9 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     return dataset
 
 
-def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, source: str) -> None:
+def require_declared_columns(
+    dataset: DatasetDict | dict[str, ParquetTextSource], config: PreprocessingConfig, source: str
+) -> None:
     """Refuse a column knob naming no column of the baked splits, before a map worker dies on a bare ``KeyError`` or an
     optional column is silently left out."""
     rendered = "text_field" if config.mode == "text" else "conversation_field"
@@ -259,7 +262,11 @@ def bake_scratch_path(destination: str) -> str:
 
 
 def bake(
-    dataset: DatasetDict, tokenizer_or_processor, config: PreprocessingConfig, output_dir: str, scratch: str
+    dataset: DatasetDict | dict[str, ParquetTextSource],
+    tokenizer_or_processor,
+    config: PreprocessingConfig,
+    output_dir: str,
+    scratch: str,
 ) -> None:
     """Every intermediate map writes ``scratch``, cleared of a killed bake's first and removed afterwards, since no
     later run re-reads them."""
@@ -345,11 +352,16 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        # Loading the corpus does not depend on the tokenizer. Join the loader before starting any map workers.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            source = pool.submit(load_input_dataset, args)
-            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-            dataset = source.result()
+        stream = find_parquet_text_source(args.input, config, args.test_size) if config.pack_sequences else None
+        if stream is not None:
+            dataset = {"train": stream}
+            tokenizer_or_processor = load_tokenizer(config)
+        else:
+            # Join the source loader before starting any map workers.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                source = pool.submit(load_input_dataset, args)
+                tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+                dataset = source.result()
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
