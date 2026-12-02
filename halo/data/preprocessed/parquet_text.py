@@ -81,13 +81,14 @@ def _encode_batch(
     eos_id: int | None,
     batch: pa.RecordBatch,
     *,
+    cap: int | None,
     keep_empty: bool,
 ) -> pa.ListArray:
     texts = batch.column(0)
     lengths = pc.binary_length(texts)
     if texts.null_count or pc.any(pc.equal(lengths, 0)).as_py():
         texts = pc.filter(texts, pc.greater(lengths, 0))
-    return tokenizer.encode_document_ids(texts, None, eos_id, parallel=False, keep_empty=keep_empty)
+    return tokenizer.encode_document_ids(texts, cap, eos_id, parallel=False, keep_empty=keep_empty)
 
 
 def _pack_units(encoded: Iterable[pa.ListArray]) -> Iterator[pa.Table]:
@@ -116,10 +117,10 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
         encoder = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     eos_id = tokenizer.eos_token_id if config.append_eos else None
     if config.packing_strategy == "bfd":
-        encode = functools.partial(_encode_batch, encoder, None, keep_empty=eos_id is not None)
+        encode = functools.partial(_encode_batch, encoder, None, cap=config.max_length, keep_empty=eos_id is not None)
         pack = functools.partial(pack_bfd_documents, seq_length=config.max_length, eos_token_id=eos_id)
     else:
-        encode = functools.partial(_encode_batch, encoder, eos_id, keep_empty=False)
+        encode = functools.partial(_encode_batch, encoder, eos_id, cap=None, keep_empty=False)
         pack = functools.partial(pack_document_batch, seq_length=config.max_length, strategy=config.packing_strategy)
     schema = pa.schema([(name, pa.list_(pa.int32())) for name in ("input_ids", "seq_lengths")])
     with pq.ParquetFile(source.path, memory_map=True) as parquet:
