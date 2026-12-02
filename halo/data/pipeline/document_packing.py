@@ -54,9 +54,10 @@ def _gather_with_eos(
     """Gather each clipped span and fill its EOS slot in the packed buffer."""
     ends = np.cumsum(sizes, dtype=np.int32)
     packed = np.empty(int(ends[-1]) if len(ends) else 0, dtype=np.int32)
-    source = values.to_numpy()
+    source = memoryview(values.to_numpy())
+    target_view = memoryview(packed)
     for start, target, count in zip(offsets.tolist(), (ends - sizes).tolist(), raw_sizes.tolist(), strict=True):
-        packed[target : target + count] = source[start : start + count]
+        target_view[target : target + count] = source[start : start + count]
     packed[ends[raw_sizes < sizes] - 1] = eos_token_id
     return pa.array(packed)
 

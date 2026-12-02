@@ -200,7 +200,8 @@ def open_file_document_tokenizer(
 
         def verify() -> dict | None:
             reference = reference_result()
-            if reference is not None and native.encode_batch_list(probes, parallel=False) != reference["probes"]:
+            # These few probes need neither the native batch scheduler nor its separate serial worker cache.
+            if reference is not None and [native.encode(text).tolist() for text in probes] != reference["probes"]:
                 raise ValueError(
                     f"gigatoken backend diverges from the HF tokenizer ({directory}) on a raw-text probe."
                 )
@@ -214,8 +215,8 @@ def open_file_document_tokenizer(
                 yield GigatokenDocumentTokenizer(native, reference["eos_id"], reference["vocabulary"])
             return
 
-        ids = native.encode_batch_list([eos], parallel=False)[0] if eos is not None else []
-        eos_id = ids[0] if len(ids) == 1 else None
+        ids = native.encode(eos) if eos is not None else ()
+        eos_id = int(ids[0]) if len(ids) == 1 else None
         vocabulary = native.vocab_size
 
         def verify_staged() -> None:
