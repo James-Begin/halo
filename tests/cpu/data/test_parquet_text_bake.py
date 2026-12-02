@@ -40,7 +40,7 @@ def model_dir(tmp_path, request):
 def test_streamed_rows_match_the_eager_artifact(tmp_path, monkeypatch, model_dir, strategy, workers, eos):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     # A whole rejected input batch, then more than one surviving pack unit and a partial tail.
-    texts = [None, ""] * 513 + [" 東京🚀", "abc\x00def", None, "x" * 128, "<|im_end|> [INST]", " ", "\n"] * 211
+    texts = [None, ""] * 1050 + [" 東京🚀", "abc\x00def", None, "x" * 128, "<|im_end|> [INST]", " ", "\n"] * 211
     table = pa.table({"body": pa.array(texts, type=pa.large_string()), "labels": [17] * len(texts)})
     parquet = tmp_path / "corpus.parquet"
     pq.write_table(table, parquet, row_group_size=117)
