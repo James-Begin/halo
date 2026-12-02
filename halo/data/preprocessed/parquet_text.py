@@ -20,11 +20,19 @@ from halo.data.pipeline.coordinated_map import (
     pack_document_batch,
     resolve_map_num_proc,
 )
+from halo.data.pipeline.document_packing import pack_bfd_documents
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
-from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    GigatokenDocumentTokenizer,
+    GigatokenTokenizerProxy,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
+
+# Ordered reads can wait on a long document while other workers finish their batches.
+_ENCODE_WINDOWS = 3
 
 
 @dataclass(frozen=True)
@@ -68,12 +76,18 @@ def _ordered_batches(pool: ThreadPoolExecutor, fn, batches: Iterable, limit: int
         yield pending.popleft().result()
 
 
-def _encode_batch(tokenizer: GigatokenTokenizerProxy, eos_id: int | None, batch: pa.RecordBatch) -> pa.ListArray:
+def _encode_batch(
+    tokenizer: GigatokenDocumentTokenizer | GigatokenTokenizerProxy,
+    eos_id: int | None,
+    batch: pa.RecordBatch,
+    *,
+    keep_empty: bool,
+) -> pa.ListArray:
     texts = batch.column(0)
     lengths = pc.binary_length(texts)
     if texts.null_count or pc.any(pc.equal(lengths, 0)).as_py():
         texts = pc.filter(texts, pc.greater(lengths, 0))
-    return tokenizer.encode_document_ids(texts, None, eos_id, parallel=False)
+    return tokenizer.encode_document_ids(texts, None, eos_id, parallel=False, keep_empty=keep_empty)
 
 
 def _pack_units(encoded: Iterable[pa.ListArray]) -> Iterator[pa.Table]:
@@ -94,11 +108,19 @@ def _pack_units(encoded: Iterable[pa.ListArray]) -> Iterator[pa.Table]:
 
 
 def pack_parquet_text(source: ParquetTextSource, tokenizer, config: PreprocessingConfig, split: str) -> Dataset:
-    """Stream into a scratch Arrow file readable by the ordinary artifact publisher; retain at most two pool windows."""
-    reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
-    encoder = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
-    encode = functools.partial(_encode_batch, encoder, tokenizer.eos_token_id if config.append_eos else None)
-    pack = functools.partial(pack_document_batch, seq_length=config.max_length, strategy=config.packing_strategy)
+    """Stream into a scratch Arrow file while bounding queued encode and pack batches."""
+    if isinstance(tokenizer, GigatokenDocumentTokenizer):
+        encoder = tokenizer
+    else:
+        reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+        encoder = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    eos_id = tokenizer.eos_token_id if config.append_eos else None
+    if config.packing_strategy == "bfd":
+        encode = functools.partial(_encode_batch, encoder, None, keep_empty=eos_id is not None)
+        pack = functools.partial(pack_bfd_documents, seq_length=config.max_length, eos_token_id=eos_id)
+    else:
+        encode = functools.partial(_encode_batch, encoder, eos_id, keep_empty=False)
+        pack = functools.partial(pack_document_batch, seq_length=config.max_length, strategy=config.packing_strategy)
     schema = pa.schema([(name, pa.list_(pa.int32())) for name in ("input_ids", "seq_lengths")])
     with pq.ParquetFile(source.path, memory_map=True) as parquet:
         count = parquet.metadata.num_rows
@@ -108,7 +130,7 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
 
         def units(pool):
             nonlocal kept
-            for unit in _pack_units(_ordered_batches(pool, encode, batches, workers)):
+            for unit in _pack_units(_ordered_batches(pool, encode, batches, workers * _ENCODE_WINDOWS)):
                 kept += len(unit)
                 yield unit
 

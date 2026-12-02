@@ -277,8 +277,13 @@ width of `input_ids` (`int32`).
 
 A packed Gigatoken bake of a local Parquet string column with no requested test split streams that column
 directly. Encoding and packing share a bounded worker pool; rejected documents are removed before counting
-packing boundaries. Only the packed rows pass through scratch. An input that needs feature decoding or a
-random train/test split uses the dataset loader as before.
+packing boundaries. Plain local `tokenizer.json` assets load directly and are checked against the Hugging Face
+Tokenizers backend before encoding. Tokenizer overrides and custom loaders use Transformers. Best-fit
+decreasing packing copies token spans after ordering and truncation, then adds EOS where it fits.
+Only the packed rows pass through scratch.
+When those rows fit in one output shard, the artifact can reuse the Arrow file if scratch and the output
+share a filesystem and file access attributes. An input that
+needs feature decoding or a random train/test split uses the dataset loader.
 
 For scratch maps and packing on `fork`, workers inherit the tokenizer and input tables. On other process
 start methods the callable is serialized once per map, not once per worker task.

@@ -2,11 +2,14 @@
 """The gigatoken tokenizer backend. Equivalence-probe tests drive a fake backend, so the guard is pinned without the
 optional extra."""
 
+import json
 import pickle
+import shutil
 
 import numpy as np
 import pytest
 from datasets import Dataset
+from huggingface_hub import try_to_load_from_cache
 from PIL import Image
 
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -17,10 +20,11 @@ from halo.model_loading.tokenizer_backend import (
     TOKENIZER_BACKENDS,
     GigatokenTokenizerProxy,
     install_processor_backend,
+    load_file_document_tokenizer,
     resolve_tokenizer_backend,
 )
 from halo.model_loading.tokenizer_setup import configure_run_tokenizer
-from tests.common.models import PINNED_REVISIONS, QWEN2_5_VL_3B, QWEN3_0_6B
+from tests.common.models import MISTRAL3_119B_MOE, PINNED_REVISIONS, QWEN2_5_VL_3B, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_processor, load_cached_tokenizer
 
 MODEL_NAME = QWEN3_0_6B
@@ -57,6 +61,40 @@ def test_hf_backend_is_passthrough():
     """No wrapping, no probes."""
     sentinel = object()
     assert resolve_tokenizer_backend(sentinel, "hf") is sentinel
+
+
+def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_path):
+    pytest.importorskip("gigatoken")
+    revision = PINNED_REVISIONS[MISTRAL3_119B_MOE]
+    hf_tokenizer = load_cached_tokenizer(MISTRAL3_119B_MOE, revision=revision)
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        cached = try_to_load_from_cache(MISTRAL3_119B_MOE, name, revision=revision)
+        assert isinstance(cached, str)
+        shutil.copyfile(cached, tmp_path / name)
+
+    tokenizer = load_file_document_tokenizer(str(tmp_path))
+    assert tokenizer is not None
+    assert len(tokenizer) == len(hf_tokenizer)
+    assert tokenizer.eos_token_id == hf_tokenizer.eos_token_id
+    texts = ["a document with words", " 東京🚀", "[INST] example", " \\n"]
+    actual = tokenizer.encode_document_ids(texts, 3, tokenizer.eos_token_id, parallel=False)
+    expected = [
+        hf_tokenizer(text, add_special_tokens=False)["input_ids"][:3] + [hf_tokenizer.eos_token_id] for text in texts
+    ]
+    assert actual.to_pylist() == expected
+    empty_documents = tokenizer.encode_document_ids(texts, 0, None, parallel=False, keep_empty=True)
+    assert empty_documents.to_pylist() == [[] for _ in texts]
+
+    settings_path = tmp_path / "tokenizer_config.json"
+    settings = json.loads(settings_path.read_bytes())
+    settings["split_special_tokens"] = True
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    assert load_file_document_tokenizer(str(tmp_path)) is None
+
+    del settings["split_special_tokens"]
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    (tmp_path / "added_tokens.json").write_text('{"legacy special": 131072}', encoding="utf-8")
+    assert load_file_document_tokenizer(str(tmp_path)) is None
 
 
 def test_vlm_processor_backend_parity():

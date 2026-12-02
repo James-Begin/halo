@@ -16,6 +16,7 @@ from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
+from transformers.models.auto.tokenization_auto import MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
@@ -30,6 +31,7 @@ from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_datas
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
+from halo.model_loading.tokenizer_backend import load_file_document_tokenizer
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -355,7 +357,19 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         stream = find_parquet_text_source(args.input, config, args.test_size) if config.pack_sequences else None
         if stream is not None:
             dataset = {"train": stream}
-            tokenizer_or_processor = load_tokenizer(config)
+            tokenizer_or_processor = None
+            if not (
+                config.trust_remote_code
+                or config.pad_token
+                or config.eos_token
+                or config.bos_token
+                or config.chat_template
+                or hf_config.model_type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+                or getattr(hf_config, "model_name", None) in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+            ):
+                tokenizer_or_processor = load_file_document_tokenizer(config.model_name_or_path)
+            if tokenizer_or_processor is None:
+                tokenizer_or_processor = load_tokenizer(config)
         else:
             # Join the source loader before starting any map workers.
             with ThreadPoolExecutor(max_workers=1) as pool:

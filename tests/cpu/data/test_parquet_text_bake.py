@@ -1,5 +1,9 @@
 """Streamed raw-text artifacts must train the same rows as eager preparation."""
 
+import errno
+import os
+import stat
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -64,6 +68,44 @@ def test_streamed_rows_match_the_eager_artifact(tmp_path, monkeypatch, model_dir
         results.append((rows.with_format("arrow")[:], rows.features, rows.split, meta.total_train_examples))
     assert results[0][0].num_rows > 0
     assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("publish", ["link", "cross-device", "different-attributes"])
+def test_streamed_arrow_publication(tmp_path, monkeypatch, model_dir, publish):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    source = tmp_path / "corpus.parquet"
+    dest = tmp_path / "out"
+    pq.write_table(pa.table({"text": ["one document", "the next document"]}), source)
+    config = PreprocessingConfig(
+        model_name_or_path=model_dir, mode="text", pack_sequences=True, tokenizer_backend="gigatoken"
+    )
+
+    packed_files = []
+    hardlink = os.link
+
+    def link(path, target, **kwargs):
+        if os.fspath(path).endswith(".arrow"):
+            packed_files.append(os.stat(path).st_ino)
+            if publish == "cross-device":
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+        hardlink(path, target, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+    if publish == "different-attributes":
+        monkeypatch.setattr(os, "listxattr", lambda path: ["user.output"] if str(path).endswith(".arrow") else [])
+        monkeypatch.setattr(os, "getxattr", lambda path, name: b"artifact")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(source), output=str(dest)), config)
+
+    [packed_inode] = packed_files
+    [shard] = (dest / "train").glob("*.arrow")
+    assert (shard.stat().st_ino == packed_inode) == (publish == "link")
+    ordinary_file = tmp_path / "ordinary.arrow"
+    ordinary_file.touch()
+    assert stat.S_IMODE(shard.stat().st_mode) == stat.S_IMODE(ordinary_file.stat().st_mode)
+    rows = load_from_disk(dest)["train"]
+    assert len(rows) == 1
+    assert len(rows[0]["seq_lengths"]) == 2
+    assert sum(rows[0]["seq_lengths"]) == len(rows[0]["input_ids"])
 
 
 @pytest.mark.parametrize(("values", "message"), [([None, ""], "Every example"), ([], "has no rows")])

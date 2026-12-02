@@ -3,7 +3,13 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 
 from __future__ import annotations
 
+import json
 import logging
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
@@ -32,6 +38,137 @@ _PROBE_TEXTS = (
 _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
+# The plain tokenizer.json loader uses only the added specials already carried inside the file.
+_FILE_TOKENIZER_FIELDS = frozenset(
+    {
+        "backend",
+        "tokenizer_class",
+        "bos_token",
+        "eos_token",
+        "unk_token",
+        "sep_token",
+        "pad_token",
+        "cls_token",
+        "mask_token",
+        "extra_special_tokens",
+        "model_max_length",
+        "processor_class",
+        "chat_template",
+    }
+)
+
+
+def _encode_gigatoken_documents(
+    native: Any,
+    texts: list[str] | pa.Array,
+    cap: int | None,
+    eos_id: int | None,
+    parallel: bool | None,
+    keep_empty: bool,
+) -> pa.ListArray:
+    if isinstance(texts, pa.Array):
+        texts = ak.from_arrow(texts.cast(pa.large_string()))
+    rows = native.encode_batch(texts, parallel=parallel)
+    if cap is not None:
+        rows = rows[:, :cap]
+    if eos_id is not None:
+        rows = ak.concatenate([rows, np.full((len(rows), 1), eos_id, dtype=np.uint32)], axis=1)
+    elif not keep_empty:
+        rows = rows[ak.num(rows, axis=1) != 0]
+    arrow = ak.to_arrow(rows, list_to32=True, extensionarray=False)
+    int32_max = np.iinfo(np.int32).max
+    if (
+        arrow.values.type == pa.uint32()
+        and native.vocab_size <= int32_max
+        and (eos_id is None or 0 <= eos_id <= int32_max)
+    ):
+        return arrow.view(pa.list_(pa.int32()))
+    return arrow.cast(pa.list_(pa.int32()))
+
+
+@dataclass(frozen=True)
+class GigatokenDocumentTokenizer:
+    """A verified tokenizer.json backend for unpadded raw documents."""
+
+    native: Any
+    eos_token_id: int | None
+    size: int
+
+    def __len__(self) -> int:
+        return self.size
+
+    def encode_document_ids(
+        self,
+        texts: list[str] | pa.Array,
+        cap: int | None,
+        eos_id: int | None,
+        *,
+        parallel: bool | None = None,
+        keep_empty: bool = False,
+    ) -> pa.ListArray:
+        return _encode_gigatoken_documents(self.native, texts, cap, eos_id, parallel, keep_empty)
+
+
+def _file_specials(settings: dict) -> list[str] | None:
+    """Resolve plain named specials; AddedToken overrides require the full Transformers loader."""
+    named = [value for key, value in settings.items() if key.endswith("_token") and value is not None]
+    extra = settings.get("extra_special_tokens") or []
+    if not isinstance(extra, list) or not all(isinstance(value, str) for value in (*named, *extra)):
+        return None
+    return list(dict.fromkeys((*named, *extra)))
+
+
+def _load_document_encoders(
+    payload: bytes, eos: str | None, specials: list[str], probes: list[str]
+) -> tuple[Any, dict | None]:
+    """Build both parsers concurrently from identical bytes; their constructors hold the GIL."""
+    script = Path(__file__).with_name("tokenizer_file_reference.py")
+    # A seekable input lets the child read the whole snapshot while the native call holds the GIL.
+    with tempfile.TemporaryFile() as snapshot, tempfile.TemporaryFile() as output:
+        snapshot.write(json.dumps((eos, specials, probes)).encode() + b"\n")
+        snapshot.write(payload)
+        snapshot.seek(0)
+        command = [sys.executable, str(script)]
+        with subprocess.Popen(command, stdin=snapshot, stdout=output) as reference:
+            native = gigatoken.Tokenizer.from_json(payload)
+            status = reference.wait()
+            if status:
+                raise subprocess.CalledProcessError(status, command)
+        output.seek(0)
+        return native, json.load(output)
+
+
+def load_file_document_tokenizer(directory: str) -> GigatokenDocumentTokenizer | None:
+    """Load the self-contained fast-tokenizer format, or defer config-driven mutations to Transformers."""
+    path = Path(directory)
+    model_file = path / "tokenizer.json"
+    config_file = path / "tokenizer_config.json"
+    if (
+        gigatoken is None
+        or not model_file.is_file()
+        or not config_file.is_file()
+        or any((path / name).exists() for name in ("added_tokens.json", "special_tokens_map.json", "tekken.json"))
+    ):
+        return None
+    settings = json.loads(config_file.read_text(encoding="utf-8"))
+    if (
+        settings.get("tokenizer_class") != "TokenizersBackend"
+        or settings.get("backend") not in (None, "tokenizers")
+        or settings.keys() - _FILE_TOKENIZER_FIELDS
+    ):
+        return None
+    specials = _file_specials(settings)
+    if specials is None:
+        return None
+
+    probes = [*_PROBE_TEXTS, " text between ".join(specials[:_MAX_SPECIAL_TOKEN_PROBES])]
+    native, reference = _load_document_encoders(model_file.read_bytes(), settings.get("eos_token"), specials, probes)
+    if reference is None:
+        return None
+    actual = native.encode_batch_list(probes, parallel=False)
+    if actual != reference["probes"]:
+        raise ValueError(f"gigatoken backend diverges from the HF tokenizer ({directory}) on a raw-text probe.")
+    return GigatokenDocumentTokenizer(native, reference["eos_id"], reference["vocabulary"])
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -63,22 +200,18 @@ class GigatokenTokenizerProxy:
         return self._compat(text, **kwargs)
 
     def encode_document_ids(
-        self, texts: list[str] | pa.Array, cap: int | None, eos_id: int | None, *, parallel: bool | None = None
+        self,
+        texts: list[str] | pa.Array,
+        cap: int | None,
+        eos_id: int | None,
+        *,
+        parallel: bool | None = None,
+        keep_empty: bool = False,
     ) -> pa.ListArray:
-        """Unpadded document IDs in Arrow, truncated on the right before EOS; zero-token rows are dropped."""
+        """Unpadded document IDs in Arrow; keep empty documents when the caller will add EOS."""
         if self._native is None:
             self._load_encoder()
-        if isinstance(texts, pa.Array):
-            # Gigatoken accepts a UTF-8 buffer with 64-bit offsets. The text bytes need no Python strings.
-            texts = ak.from_arrow(texts.cast(pa.large_string()))
-        rows = self._native.encode_batch(texts, parallel=parallel)
-        if cap is not None:
-            rows = rows[:, :cap]
-        if eos_id is not None:
-            rows = ak.concatenate([rows, np.full((len(rows), 1), eos_id, dtype=np.uint32)], axis=1)
-        else:
-            rows = rows[ak.num(rows, axis=1) != 0]
-        return ak.to_arrow(rows, list_to32=True, extensionarray=False).cast(pa.list_(pa.int32()))
+        return _encode_gigatoken_documents(self._native, texts, cap, eos_id, parallel, keep_empty)
 
     @property  # type: ignore[misc]
     def __class__(self) -> type:
