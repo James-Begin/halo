@@ -26,7 +26,8 @@ def test_raw_document_packing_matches_trl_with_ties_and_truncation(seq_length, l
     if eos_token_id is not None:
         rows = [row + [eos_token_id] for row in column.to_pylist()]
         eager = pa.table({"input_ids": pa.array(rows, type=pa.list_(pa.int32()))})
-    assert pack_bfd_documents(documents, seq_length, eos_token_id=eos_token_id).equals(_pack_bfd(eager, seq_length))
+    packed = pack_bfd_documents(documents, seq_length, eos_token_id=eos_token_id)
+    assert pa.Table.from_batches([packed]).equals(_pack_bfd(eager, seq_length))
 
 
 def test_bfd_rejects_nonpositive_sequence_length():

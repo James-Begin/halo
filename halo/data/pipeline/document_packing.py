@@ -61,7 +61,7 @@ def _gather_with_eos(
     return pa.array(packed)
 
 
-def pack_bfd_documents(documents: pa.Table, seq_length: int, *, eos_token_id: int | None = None) -> pa.Table:
+def pack_bfd_documents(documents: pa.Table, seq_length: int, *, eos_token_id: int | None = None) -> pa.RecordBatch:
     """Pack a raw int32 token column in TRL BFD order, truncating overflow and preserving document lengths."""
     if seq_length < 1:
         raise ValueError("Best-fit decreasing packing requires a positive sequence length.")
@@ -81,9 +81,7 @@ def pack_bfd_documents(documents: pa.Table, seq_length: int, *, eos_token_id: in
         packed = _gather_with_eos(column.values, offsets[order], ordered_sizes, raw_sizes[order], eos_token_id)
     token_offsets = np.cumsum([0, *row_lengths], dtype=np.int32)
     document_offsets = np.cumsum([0, *(len(row) for row in rows)], dtype=np.int32)
-    return pa.table(
-        {
-            "input_ids": pa.ListArray.from_arrays(token_offsets, packed),
-            "seq_lengths": pa.ListArray.from_arrays(document_offsets, pa.array(ordered_sizes)),
-        }
+    return pa.record_batch(
+        [pa.ListArray.from_arrays(token_offsets, packed), pa.ListArray.from_arrays(document_offsets, ordered_sizes)],
+        names=["input_ids", "seq_lengths"],
     )

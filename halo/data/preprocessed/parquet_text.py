@@ -238,10 +238,11 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
             pa.ipc.new_stream(file, schema) as writer,
             ThreadPoolExecutor(max_workers=encode_workers) as pool,
         ):
+            write_packed = writer.write_batch if config.packing_strategy == "bfd" else writer.write_table
             encoded = _ordered_batches(pool, encode, batches, encode_workers + 1)
             for unit in _pack_units(encoded):
                 kept += unit.num_rows
-                writer.write_table(pack(unit))
+                write_packed(pack(unit))
     if count and not kept:
         raise ValueError(
             f"Every example in the '{split}' split was dropped during tokenization ({count} → 0). "
