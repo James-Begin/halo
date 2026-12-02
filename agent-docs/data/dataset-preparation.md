@@ -265,7 +265,8 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-The raw-text map encodes batches and drops rejected documents before writing token IDs and masks.
+The raw-text map encodes batches and drops rejected documents before writing token IDs. It writes attention
+masks for unpacked output; the packer does not use them.
 Other modes filter after tokenization. The tool writes intermediate datasets to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same

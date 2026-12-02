@@ -22,9 +22,6 @@ from halo.data.conversation import (
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
-# Encodings hold per-token buffers until the entire native call returns.
-_ENCODE_BATCH_SIZE = 64
-
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
     "system_prompt",
@@ -162,6 +159,7 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
+    include_attention_mask: bool = True,
 ) -> Callable[[dict[str, list]], pa.Table]:
     """Encode raw documents together, leaving packed overflow to the packing strategy."""
     eos_id = tokenizer.eos_token_id if append_eos else None
@@ -175,13 +173,7 @@ def build_text_batch_processor(
             backend.no_padding()
             backend.no_truncation()
             backend.encode_special_tokens = tokenizer.split_special_tokens
-            encoded = (
-                result.ids
-                for start in range(0, len(valid), _ENCODE_BATCH_SIZE)
-                for result in backend.encode_batch_fast(
-                    valid[start : start + _ENCODE_BATCH_SIZE], add_special_tokens=False
-                )
-            )
+            encoded = (result.ids for result in backend.encode_batch_fast(valid, add_special_tokens=False))
         elif valid and getattr(tokenizer, "is_fast", False):
             encoded = tokenizer(valid, add_special_tokens=False, truncation=False, return_attention_mask=False)[
                 "input_ids"
@@ -198,6 +190,8 @@ def build_text_batch_processor(
                 input_ids.append(ids)
         # The typed buffers also handle a worker whose entire first batch is rejected.
         tokens = pa.array(input_ids, type=pa.list_(pa.int32()))
+        if not include_attention_mask:
+            return pa.table({"input_ids": tokens})
         mask = pa.ListArray.from_arrays(tokens.offsets, pa.repeat(pa.scalar(1, pa.int8()), len(tokens.values)))
         return pa.table({"input_ids": tokens, "attention_mask": mask})
 
