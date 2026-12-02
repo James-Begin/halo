@@ -27,6 +27,7 @@ from halo.data.pipeline.document_packing import pack_bfd_documents
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
+from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_backend import (
     GigatokenDocumentTokenizer,
     GigatokenTokenizerProxy,
@@ -34,11 +35,9 @@ from halo.model_loading.tokenizer_backend import (
 )
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
 
-# Additional threads contend with the serial Parquet decoder and Arrow writer on the same pipeline.
-_MAX_STREAM_WORKERS = 8
-# Decode and encode multiple packing units together to amortize the Rust/Arrow call overhead.
-_PACK_UNITS_PER_READ = 2
-_READ_BATCH_ROWS = _PACK_UNITS_PER_READ * PACK_BATCH_ROWS
+# Encode several packing units per native call, but keep the original packing boundaries after rejection.
+_READ_BATCH_ROWS = 4 * PACK_BATCH_ROWS
+_READ_AHEAD_BATCHES = 4
 
 
 @dataclass(frozen=True)
@@ -102,8 +101,9 @@ def _prefetched_batches(
         slots.release()
         yield batch
 
-def _stream_workers(config: PreprocessingConfig) -> int:
-    return max(1, min(resolve_map_num_proc(config.num_proc), _MAX_STREAM_WORKERS))
+
+def _parquet_batches(reader: pq.ParquetFile, config: PreprocessingConfig) -> Iterator[pa.RecordBatch]:
+    return reader.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[config.text_field], use_threads=False)
 
 
 @contextmanager
@@ -112,9 +112,9 @@ def prefetch_parquet_text(
 ) -> Iterator[ParquetTextSource]:
     """Keep one bounded read window ahead, including during tokenizer setup."""
     with pq.ParquetFile(source.path, memory_map=True) as reader, ThreadPoolExecutor(max_workers=1) as pool:
-        batches = reader.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[config.text_field], use_threads=False)
+        batches = _parquet_batches(reader, config)
         queue: SimpleQueue[pa.RecordBatch | BaseException | None] = SimpleQueue()
-        slots = Semaphore(_stream_workers(config))
+        slots = Semaphore(_READ_AHEAD_BATCHES)
         done = Event()
         task = pool.submit(_read_parquet_batches, batches, queue, slots, done)
         try:
@@ -142,12 +142,13 @@ def _encode_batch(
     *,
     cap: int | None,
     keep_empty: bool,
+    parallel: bool | None,
 ) -> pa.ListArray:
     texts = batch.column(0)
     lengths = pc.binary_length(texts)
     if texts.null_count or pc.any(pc.equal(lengths, 0)).as_py():
         texts = pc.filter(texts, pc.greater(lengths, 0))
-    return tokenizer.encode_document_ids(texts, cap, eos_id, parallel=False, keep_empty=keep_empty)
+    return tokenizer.encode_document_ids(texts, cap, eos_id, parallel=parallel, keep_empty=keep_empty)
 
 
 def _pack_units(encoded: Iterable[pa.ListArray]) -> Iterator[pa.Table]:
@@ -175,37 +176,39 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
         reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
         encoder = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     eos_id = tokenizer.eos_token_id if config.append_eos else None
+    available = available_cpu_count()
+    workers = min(available, max(1, resolve_map_num_proc(config.num_proc)))
+    # In the full-CPU case give encoding to Rayon's pool; never nest it inside several Python workers.
+    native_parallel = workers > 1 and workers == available
+    encode_workers = 1 if native_parallel else min(workers, _READ_AHEAD_BATCHES)
+    parallel = None if native_parallel else False
     if config.packing_strategy == "bfd":
-        encode = functools.partial(_encode_batch, encoder, None, cap=config.max_length, keep_empty=eos_id is not None)
+        encode = functools.partial(
+            _encode_batch, encoder, None, cap=config.max_length, keep_empty=eos_id is not None, parallel=parallel
+        )
         pack = functools.partial(pack_bfd_documents, seq_length=config.max_length, eos_token_id=eos_id)
     else:
-        encode = functools.partial(_encode_batch, encoder, eos_id, cap=None, keep_empty=False)
+        encode = functools.partial(_encode_batch, encoder, eos_id, cap=None, keep_empty=False, parallel=parallel)
         pack = functools.partial(pack_document_batch, seq_length=config.max_length, strategy=config.packing_strategy)
     schema = pa.schema([(name, pa.list_(pa.int32())) for name in ("input_ids", "seq_lengths")])
     reader = nullcontext(source.reader) if source.reader is not None else pq.ParquetFile(source.path, memory_map=True)
     with reader as parquet:
         count = parquet.metadata.num_rows
-        workers = max(1, min(_stream_workers(config), (count + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS))
         batches = source.batches
         if batches is None:
-            batches = parquet.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[config.text_field], use_threads=False)
+            batches = _parquet_batches(parquet, config)
         kept = 0
-
-        def units(pool):
-            nonlocal kept
-            encoded = _ordered_batches(pool, encode, batches, max(1, workers // _PACK_UNITS_PER_READ))
-            for unit in _pack_units(encoded):
-                kept += len(unit)
-                yield unit
 
         # A buffered Python file coalesces the IPC writer's small writes.
         with (
             tempfile.NamedTemporaryFile(dir=ensure_cache_dir(), suffix=".arrow", delete=False) as file,
             pa.ipc.new_stream(file, schema) as writer,
-            ThreadPoolExecutor(max_workers=workers) as pool,
+            ThreadPoolExecutor(max_workers=encode_workers) as pool,
         ):
-            for packed in _ordered_batches(pool, pack, units(pool), workers):
-                writer.write_table(packed)
+            encoded = _ordered_batches(pool, encode, batches, encode_workers + 1)
+            for unit in _pack_units(encoded):
+                kept += unit.num_rows
+                writer.write_table(pack(unit))
     if count and not kept:
         raise ValueError(
             f"Every example in the '{split}' split was dropped during tokenization ({count} → 0). "

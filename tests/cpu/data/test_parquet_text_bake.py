@@ -9,7 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 from datasets import load_from_disk
 
-from halo.data.preprocessed import prepare_dataset_tool
+from halo.data.preprocessed import parquet_text, prepare_dataset_tool
 from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
 from halo.data.preprocessed.parquet_text import find_parquet_text_source
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
@@ -40,8 +40,9 @@ def model_dir(tmp_path, request):
 )
 def test_streamed_rows_match_the_eager_artifact(tmp_path, monkeypatch, model_dir, strategy, workers, eos):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(parquet_text, "available_cpu_count", lambda: workers)
     # A whole rejected input batch, then more than one surviving pack unit and a partial tail.
-    texts = [None, ""] * 1050 + [" 東京🚀", "abc\x00def", None, "x" * 128, "<|im_end|> [INST]", " ", "\n"] * 211
+    texts = [None, ""] * 2050 + [" 東京🚀", "abc\x00def", None, "x" * 128, "<|im_end|> [INST]", " ", "\n"] * 211
     table = pa.table({"body": pa.array(texts, type=pa.large_string()), "labels": [17] * len(texts)})
     parquet = tmp_path / "corpus.parquet"
     pq.write_table(table, parquet, row_group_size=117)
@@ -140,7 +141,7 @@ def test_stream_selection_preserves_validation_and_split_semantics(tmp_path, mon
 def test_prefetch_stops_when_tokenizer_load_fails(tmp_path, monkeypatch, model_dir):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     path = tmp_path / "input.parquet"
-    pq.write_table(pa.table({"text": ["example"] * 3000}), path)
+    pq.write_table(pa.table({"text": ["example"] * 17000}), path)
 
     def unreadable(_config):
         raise OSError("tokenizer could not be loaded")
