@@ -8,6 +8,8 @@ import logging
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -132,9 +134,14 @@ def _file_specials(settings: dict) -> list[str] | None:
     return list(dict.fromkeys((*named, *extra)))
 
 
+class UnsupportedFileDocumentTokenizer(ValueError):
+    """The direct loader cannot reproduce the Transformers tokenizer configuration."""
+
+
+@contextmanager
 def _load_document_encoders(
     payload: bytes, eos: str | None, specials: list[str], probes: list[str]
-) -> tuple[Any, dict | None]:
+) -> Iterator[tuple[Any, Callable[[], dict | None]]]:
     """Build both parsers concurrently from identical bytes; their constructors hold the GIL."""
     script = Path(__file__).with_name("tokenizer_file_reference.py")
     # A seekable input lets the child read the whole snapshot while the native call holds the GIL.
@@ -145,15 +152,22 @@ def _load_document_encoders(
         command = [sys.executable, str(script)]
         with subprocess.Popen(command, stdin=snapshot, stdout=output) as reference:
             native = gigatoken.Tokenizer.from_json(payload)
-            status = reference.wait()
-            if status:
-                raise subprocess.CalledProcessError(status, command)
-        output.seek(0)
-        return native, json.load(output)
+
+            def reference_result() -> dict | None:
+                status = reference.wait()
+                if status:
+                    raise subprocess.CalledProcessError(status, command)
+                output.seek(0)
+                return json.load(output)
+
+            yield native, reference_result
 
 
-def load_file_document_tokenizer(directory: str) -> GigatokenDocumentTokenizer | None:
-    """Load the self-contained fast-tokenizer format, or defer config-driven mutations to Transformers."""
+@contextmanager
+def open_file_document_tokenizer(
+    directory: str, *, verify_before_use: bool = True
+) -> Iterator[GigatokenDocumentTokenizer | None]:
+    """Verify before use, or on exit when the caller keeps every result staged until then."""
     path = Path(directory)
     model_file = path / "tokenizer.json"
     config_file = path / "tokenizer_config.json"
@@ -165,26 +179,62 @@ def load_file_document_tokenizer(directory: str) -> GigatokenDocumentTokenizer |
         # Transformers only considers Tekken when its optional backend is available.
         or (is_mistral_common_available() and (path / "tekken.json").exists())
     ):
-        return None
+        yield None
+        return
     settings = json.loads(config_file.read_text(encoding="utf-8"))
     if (
         settings.get("tokenizer_class") != "TokenizersBackend"
         or settings.get("backend") not in (None, "tokenizers")
         or settings.keys() - _FILE_TOKENIZER_FIELDS
     ):
-        return None
+        yield None
+        return
     specials = _file_specials(settings)
     if specials is None:
-        return None
+        yield None
+        return
 
     probes = [*_PROBE_TEXTS, " text between ".join(specials[:_MAX_SPECIAL_TOKEN_PROBES])]
-    native, reference = _load_document_encoders(model_file.read_bytes(), settings.get("eos_token"), specials, probes)
-    if reference is None:
-        return None
-    actual = native.encode_batch_list(probes, parallel=False)
-    if actual != reference["probes"]:
-        raise ValueError(f"gigatoken backend diverges from the HF tokenizer ({directory}) on a raw-text probe.")
-    return GigatokenDocumentTokenizer(native, reference["eos_id"], reference["vocabulary"])
+    eos = settings.get("eos_token")
+    with _load_document_encoders(model_file.read_bytes(), eos, specials, probes) as (native, reference_result):
+
+        def verify() -> dict | None:
+            reference = reference_result()
+            if reference is not None and native.encode_batch_list(probes, parallel=False) != reference["probes"]:
+                raise ValueError(
+                    f"gigatoken backend diverges from the HF tokenizer ({directory}) on a raw-text probe."
+                )
+            return reference
+
+        if verify_before_use:
+            reference = verify()
+            if reference is None:
+                yield None
+            else:
+                yield GigatokenDocumentTokenizer(native, reference["eos_id"], reference["vocabulary"])
+            return
+
+        ids = native.encode_batch_list([eos], parallel=False)[0] if eos is not None else []
+        eos_id = ids[0] if len(ids) == 1 else None
+        vocabulary = native.vocab_size
+
+        def verify_staged() -> None:
+            reference = verify()
+            if reference is None or reference["eos_id"] != eos_id or reference["vocabulary"] != vocabulary:
+                raise UnsupportedFileDocumentTokenizer(directory)
+
+        try:
+            yield GigatokenDocumentTokenizer(native, eos_id, vocabulary)
+        except Exception:
+            verify_staged()  # If the direct loader was ineligible, retry even if the unverified bake failed first.
+            raise
+        else:
+            verify_staged()
+
+
+def load_file_document_tokenizer(directory: str) -> GigatokenDocumentTokenizer | None:
+    with open_file_document_tokenizer(directory) as tokenizer:
+        return tokenizer
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:

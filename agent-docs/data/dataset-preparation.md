@@ -276,12 +276,12 @@ output first removes the copies a killed bake left there. Completion-only labels
 width of `input_ids` (`int32`).
 
 A packed Gigatoken bake of a local Parquet string column with no requested test split streams that column
-directly. Parquet decoding reads ahead of encoding, and the packer writes each group of surviving documents in
-source order. When the bake can use all available CPUs, Gigatoken parallelizes encoding in its native thread pool
-instead of using multiple Python workers. Plain local `tokenizer.json` assets load directly
-and are checked against the Hugging Face Tokenizers backend before encoding. Tokenizer overrides or a selected
-Tekken backend use Transformers. Best-fit decreasing packing copies token spans after ordering and truncation,
-then adds EOS where it fits.
+directly. The reader decodes independent groups of pages in parallel where the file layout permits and otherwise
+uses Arrow's normal reader. Packing preserves source order across decode boundaries. When the bake can use all
+available CPUs, Gigatoken parallelizes encoding in its native thread pool instead of using multiple Python workers.
+Plain local `tokenizer.json` assets can load directly; their IDs are checked against Hugging Face Tokenizers before
+the bake is published. Tokenizer overrides or a selected Tekken backend use Transformers. Best-fit decreasing
+packing copies token spans after ordering and truncation, then adds EOS where it fits.
 Only the packed rows pass through scratch.
 When those rows fit in one output shard, the artifact can reuse the Arrow file if scratch and the output
 share a filesystem and file access attributes. An input that

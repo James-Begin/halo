@@ -13,6 +13,7 @@ from halo.data.preprocessed import parquet_text, prepare_dataset_tool
 from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
 from halo.data.preprocessed.parquet_text import find_parquet_text_source
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
+from halo.data.sources import parquet_pages
 from tests.common.models import MISTRAL3_119B_MOE, PINNED_REVISIONS, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_config, load_cached_tokenizer
 
@@ -45,7 +46,15 @@ def test_streamed_rows_match_the_eager_artifact(tmp_path, monkeypatch, model_dir
     texts = [None, ""] * 2050 + [" 東京🚀", "abc\x00def", None, "x" * 128, "<|im_end|> [INST]", " ", "\n"] * 211
     table = pa.table({"body": pa.array(texts, type=pa.large_string()), "labels": [17] * len(texts)})
     parquet = tmp_path / "corpus.parquet"
-    pq.write_table(table, parquet, row_group_size=117)
+    if workers > 1 and strategy == "bfd":
+        # Force several page windows from one row group; rejection must not reset the pack boundaries.
+        monkeypatch.setattr(parquet_pages, "_DECODE_WINDOW_BYTES", 4 << 10)
+        pq.write_table(table, parquet, use_dictionary=False, data_page_size=1024, write_batch_size=64)
+        with pq.ParquetFile(parquet) as reader:
+            windows = parquet_pages.read_text_page_metadata(str(parquet), reader, "body", workers)
+        assert windows is not None and windows.num_row_groups > 1
+    else:
+        pq.write_table(table, parquet, row_group_size=117)
     results = []
     source = f"file://{parquet}"
     for name, backend in (("eager", "hf"), ("stream", "gigatoken")):

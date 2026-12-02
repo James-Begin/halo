@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -15,7 +16,7 @@ from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedConfig, PreTrainedTokenizer
 from transformers.models.auto.tokenization_auto import MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
@@ -31,7 +32,11 @@ from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_datas
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
-from halo.model_loading.tokenizer_backend import load_file_document_tokenizer
+from halo.model_loading.tokenizer_backend import (
+    GigatokenDocumentTokenizer,
+    UnsupportedFileDocumentTokenizer,
+    open_file_document_tokenizer,
+)
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -293,6 +298,33 @@ def bake(
     logger.info("=" * 60)
 
 
+def _bake_parquet_text(
+    source: ParquetTextSource, config: PreprocessingConfig, hf_config: PreTrainedConfig, staged: str, scratch: str
+) -> None:
+    def write(tokenizer_context: AbstractContextManager[GigatokenDocumentTokenizer | None]) -> None:
+        with prefetch_parquet_text(source, config) as prefetched, tokenizer_context as tokenizer:
+            if tokenizer is None:
+                tokenizer = load_tokenizer(config)
+            bake({"train": prefetched}, tokenizer, config, staged, scratch)
+
+    if not (
+        config.trust_remote_code
+        or config.pad_token
+        or config.eos_token
+        or config.bos_token
+        or config.chat_template
+        or hf_config.model_type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+        or getattr(hf_config, "model_name", None) in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+    ):
+        try:
+            write(open_file_document_tokenizer(config.model_name_or_path, verify_before_use=False))
+        except UnsupportedFileDocumentTokenizer:
+            shutil.rmtree(staged, ignore_errors=True)
+        else:
+            return
+    write(contextlib.nullcontext())
+
+
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
@@ -349,37 +381,24 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             f"Another prepare_dataset.py is baking {args.output}: two bakes of one output remove each other's scratch "
             "and staged output. Wait for it to finish, or bake to another --output."
         )
-    with held, contextlib.ExitStack() as cleanup:
+    with held:
         if output_type == "local":
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        stream = find_parquet_text_source(args.input, config, args.test_size) if config.pack_sequences else None
-        if stream is not None:
-            prefetched = cleanup.enter_context(prefetch_parquet_text(stream, config))
-            tokenizer_or_processor = None
-            if not (
-                config.trust_remote_code
-                or config.pad_token
-                or config.eos_token
-                or config.bos_token
-                or config.chat_template
-                or hf_config.model_type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
-                or getattr(hf_config, "model_name", None) in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
-            ):
-                tokenizer_or_processor = load_file_document_tokenizer(config.model_name_or_path)
-            if tokenizer_or_processor is None:
-                tokenizer_or_processor = load_tokenizer(config)
-            dataset = {"train": prefetched}
-        else:
-            # Join the source loader before starting any map workers.
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                source = pool.submit(load_input_dataset, args)
-                tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-                dataset = source.result()
-        require_declared_columns(dataset, config, args.input)
         try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
+            stream = find_parquet_text_source(args.input, config, args.test_size) if config.pack_sequences else None
+            if stream is not None:
+                require_declared_columns({"train": stream}, config, args.input)
+                _bake_parquet_text(stream, config, hf_config, staged, scratch)
+            else:
+                # Join the source loader before starting any map workers.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    source = pool.submit(load_input_dataset, args)
+                    tokenizer = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+                    dataset = source.result()
+                require_declared_columns(dataset, config, args.input)
+                bake(dataset, tokenizer, config, staged, scratch)
             if output_type == "local":
                 publish_local_output(staged, destination)
         except BaseException:
