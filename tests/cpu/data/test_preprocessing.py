@@ -9,6 +9,8 @@ from dataclasses import asdict
 import pytest
 from datasets import Dataset, load_from_disk
 from huggingface_hub.errors import EntryNotFoundError
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.preprocessed import metadata as mod
@@ -70,6 +72,34 @@ def test_shard_info_and_index():
         os.unlink(temp_path)
 
     print("  ShardInfo and ShardIndex: PASSED")
+
+
+@pytest.mark.parametrize(
+    ("pack", "append_eos", "expected"),
+    [
+        (True, True, [[3, 2, 3, 1], [1], [2, 1]]),
+        (False, True, [[3, 1], [1], [2, 1]]),
+        (False, False, [[3, 2], [2]]),
+    ],
+)
+def test_raw_text_batch_preserves_document_boundaries(pack, append_eos, expected, tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    vocab = {"<unk>": 0, "</s>": 1, "green": 2, "blue": 3}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="</s>", unk_token="<unk>")
+    dataset = Dataset.from_dict({"body": [None, "blue green blue", "", " ", "green"]})
+    config = PreprocessingConfig(
+        model_name_or_path="word-level",
+        mode="text",
+        text_field="body",
+        max_length=2,
+        pack_sequences=pack,
+        append_eos=append_eos,
+        num_proc=1,
+    )
+    result = tokenize_dataset(dataset, tokenizer, config)
+    assert result[:] == {"input_ids": expected, "attention_mask": [[1] * len(ids) for ids in expected]}
 
 
 def test_tokenize_dataset():

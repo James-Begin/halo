@@ -12,7 +12,7 @@ from accelerate import PartialState
 from datasets import Dataset, DatasetDict
 
 import halo.data.pipeline.coordinated_map as coordination
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
+from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, scratch_dataset_maps
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, map_cache_file_name
 from tests.common.gloo import run_gloo_ranks
 
@@ -138,6 +138,14 @@ def test_workers_write_the_single_process_rows_under_its_cache_name(
     (single_rows, single_names), (pooled_rows, pooled_names) = runs
     assert pooled_rows == single_rows
     assert pooled_names == single_names
+
+
+def test_scratch_workers_keep_closures_and_bound_arguments_separate(tmp_path):
+    with scratch_dataset_maps(str(tmp_path / "bake")):
+        for offset in (3, 9):
+            mapped = coordinated_map(_ROWS, _closure_adding(offset), num_proc=2)
+            selected = coordinated_filter(mapped, _below, input_columns=["y"], fn_kwargs={"bound": 12}, num_proc=2)
+            assert list(selected["y"]) == list(range(offset, 12))
 
 
 def test_the_cache_name_keys_the_bare_callable_not_its_wrapper():
