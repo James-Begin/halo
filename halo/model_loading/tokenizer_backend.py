@@ -6,10 +6,14 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+import numpy as np
+import pyarrow as pa
+
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
 
 try:
+    import awkward as ak
     import gigatoken
 except ImportError:
     gigatoken = None
@@ -34,14 +38,14 @@ def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
     """Unpickle hook: recreate the proxy with the Rust backend dropped (rebuilt lazily)."""
     proxy = GigatokenTokenizerProxy.__new__(GigatokenTokenizerProxy)
     object.__setattr__(proxy, "_wrapped", tokenizer)
+    object.__setattr__(proxy, "_native", None)
     object.__setattr__(proxy, "_compat", None)
     return proxy
 
 
 class GigatokenTokenizerProxy:
-    """Stand-in for an HF tokenizer encoding via gigatoken. Only ``__call__`` reaches Rust; ``__class__`` reports the
-    wrapped type so ``isinstance`` checks behave. The backend is dropped on pickling and rebuilt lazily in map
-    workers."""
+    """Encode through Gigatoken with the wrapped HF type for ``isinstance``. Spawned workers rebuild the encoder
+    on first use; a fork inherits it."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
         if gigatoken is None:
@@ -49,25 +53,39 @@ class GigatokenTokenizerProxy:
                 "tokenizer_backend='gigatoken' requires the gigatoken package. "
                 "Install the extra: uv pip install 'halo[gigatoken]'."
             )
+        # Both interfaces share one encoder; only the wrapped HF tokenizer travels to spawned workers.
         object.__setattr__(self, "_wrapped", tokenizer)
-        object.__setattr__(self, "_compat", gigatoken.Tokenizer(tokenizer).as_hf())
+        self._load_encoder()
 
     def __call__(self, text: Any = None, **kwargs: Any) -> Any:
         if self._compat is None:
-            object.__setattr__(self, "_compat", gigatoken.Tokenizer(self._wrapped).as_hf())
+            self._load_encoder()
         return self._compat(text, **kwargs)
+
+    def encode_document_ids(self, texts: list[str], cap: int | None, eos_id: int | None) -> pa.ListArray:
+        """Unpadded document IDs in Arrow, truncated on the right before EOS; zero-token rows are dropped."""
+        if self._native is None:
+            self._load_encoder()
+        rows = self._native.encode_batch(texts)
+        if cap is not None:
+            rows = rows[:, :cap]
+        if eos_id is not None:
+            rows = ak.concatenate([rows, np.full((len(rows), 1), eos_id, dtype=np.uint32)], axis=1)
+        else:
+            rows = rows[ak.num(rows, axis=1) != 0]
+        return ak.to_arrow(rows, list_to32=True, extensionarray=False).cast(pa.list_(pa.int32()))
 
     @property  # type: ignore[misc]
     def __class__(self) -> type:
         return type(self._wrapped)
 
     def __getattr__(self, name: str) -> Any:
-        if name in ("_wrapped", "_compat"):
+        if name in ("_wrapped", "_native", "_compat"):
             raise AttributeError(name)
         return getattr(self._wrapped, name)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name in ("_wrapped", "_compat"):
+        if name in ("_wrapped", "_native", "_compat"):
             object.__setattr__(self, name, value)
         else:
             setattr(self._wrapped, name, value)
@@ -77,6 +95,10 @@ class GigatokenTokenizerProxy:
 
     def __reduce__(self):
         return (_rebuild_proxy, (self._wrapped,))
+
+    def _load_encoder(self) -> None:
+        self._native = gigatoken.Tokenizer(self._wrapped)
+        self._compat = self._native.as_hf()
 
 
 def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:

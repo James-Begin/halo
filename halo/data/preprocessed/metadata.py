@@ -27,6 +27,7 @@ from halo.data.sources.paths import (
     s3_object_key,
 )
 from halo.data.sources.s3_dataset_store import read_control_json_with_cache
+from halo.env import env_flag
 from halo.model_loading.tokenizer_backend import TokenizerBackend
 from halo.model_loading.tokenizer_setup import load_chat_template, resolve_tokenizer
 
@@ -177,6 +178,8 @@ class PreprocessingConfig:
     max_pixels: int | None = field(default=None, metadata={"help": "(is_vlm) Maximum pixels per image."})
 
     def __post_init__(self) -> None:
+        if self.mode == "text" and not self.is_vlm and env_flag("HALO_RAW_TEXT_GIGATOKEN"):
+            self.tokenizer_backend = "gigatoken"
         modes, strategies = get_args(_PreprocessingMode), get_args(_PackingStrategy)
         if self.mode not in modes:
             raise ValueError(f"Invalid preprocessing mode '{self.mode}'. Expected one of {list(modes)}.")

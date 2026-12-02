@@ -179,6 +179,32 @@ def test_tokenize_dataset_backend_parity(mode):
     assert results["gigatoken"] == results["hf"], "the backends baked different columns"
 
 
+@pytest.mark.parametrize(("pack", "eos"), [(True, True), (False, False), (False, True)])
+def test_native_raw_text_matches_hf_across_document_boundaries(monkeypatch, tmp_path, pack, eos):
+    pytest.importorskip("gigatoken")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    texts = [None, "", "  ", "東京 🚀\n", "a document longer than one token", "<|im_end|>"]
+    dataset = Dataset.from_dict({"text": texts})
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    knobs = {
+        "model_name_or_path": MODEL_NAME,
+        "mode": "text",
+        "pack_sequences": pack,
+        "append_eos": eos,
+        "max_length": 1,
+        "num_proc": 1,
+    }
+    monkeypatch.delenv("HALO_RAW_TEXT_GIGATOKEN", raising=False)
+    expected = tokenize_dataset(dataset, tokenizer, PreprocessingConfig(**knobs))
+    monkeypatch.setenv("HALO_RAW_TEXT_GIGATOKEN", "1")
+    config = PreprocessingConfig(**knobs)
+    assert config.tokenizer_backend == "gigatoken"
+    assert PreprocessingConfig(model_name_or_path=MODEL_NAME).tokenizer_backend == "hf"
+    actual = tokenize_dataset(dataset, tokenizer, config)
+    assert actual.features == expected.features
+    assert actual[:] == expected[:]
+
+
 class _FakeGigatoken:
     """``corrupt=None`` is a faithful backend."""
 
