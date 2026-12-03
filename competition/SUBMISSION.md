@@ -44,7 +44,9 @@ cache, download included.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+[Gigatoken](https://github.com/marcelroed/gigatoken), the Rust BPE encoder Halo already ships as its optional
+`halo[gigatoken]` extra: its `from_json` loader and native batch encoder do the tokenization. The streaming
+reader, page-window decode, direct tokenizer load with its deferred check, packer and artifact reuse are this work.
 
 ## Limits
 
