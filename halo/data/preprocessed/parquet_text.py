@@ -4,10 +4,11 @@ import functools
 import glob
 import os
 import tempfile
+import threading
 from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
 
@@ -38,6 +39,8 @@ from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effor
 # Encode several packing units per native call, but keep the original packing boundaries after rejection.
 _READ_BATCH_ROWS = 4 * PACK_BATCH_ROWS
 _READ_AHEAD_BATCHES = 4
+# CPUs the bake's default worker count leaves to the tool's own process and the host.
+BAKE_RESERVED_CPUS = 2
 
 
 @dataclass(frozen=True)
@@ -79,29 +82,31 @@ def _parquet_batches(reader: pq.ParquetFile, config: PreprocessingConfig) -> Ite
 
 @contextmanager
 def prefetch_parquet_text(source: ParquetTextSource, config: PreprocessingConfig) -> Iterator[ParquetTextSource]:
-    """Decode source-ordered windows ahead of tokenizer setup and encoding: independent page groups of one large row
-    group where the layout permits, else runs of the file's own row groups. A lone row group is read in bounded
-    batches."""
+    """Decode source-ordered windows ahead of tokenizer setup and encoding: independent page groups where the layout
+    permits, else runs of the file's own row groups. A file that fits one window, or a row group that alone decodes
+    past one, is read in bounded batches."""
     workers = min(available_cpu_count(), max(1, resolve_map_num_proc(config.num_proc)))
     with pq.ParquetFile(source.path, memory_map=True) as reader:
-        metadata = read_text_page_metadata(source.path, reader, config.text_field, workers)
-        if metadata is None and (workers < 2 or reader.num_row_groups < 2):
+        metadata = read_text_page_metadata(source.path, reader, config.text_field, workers) or reader.metadata
+        windows = row_group_windows(metadata, config.text_field)
+        if windows is None or len(windows) < 2:
             yield ParquetTextSource(source.path, source.column_names, reader, _parquet_batches(reader, config))
             return
         decode_workers = min(workers, 8)
-        windows = (
-            nullcontext(reader)
-            if metadata is None
-            else pq.ParquetFile(source.path, metadata=metadata, memory_map=True)
-        )
-        with windows as pages, ThreadPoolExecutor(max_workers=decode_workers) as decoders:
+        local = threading.local()
+        with ExitStack() as readers, ThreadPoolExecutor(max_workers=decode_workers) as decoders:
 
             def decode(indexes: list[int]) -> pa.RecordBatch:
-                chunks = pages.read_row_groups(indexes, columns=[config.text_field], use_threads=False).column(0)
+                # Every read sets its ParquetFile's thread option, so a decoder never shares one.
+                if not hasattr(local, "pages"):
+                    local.pages = readers.enter_context(
+                        pq.ParquetFile(source.path, metadata=metadata, memory_map=True)
+                    )
+                chunks = local.pages.read_row_groups(indexes, columns=[config.text_field], use_threads=False).column(0)
                 texts = chunks.chunk(0) if chunks.num_chunks == 1 else chunks.combine_chunks()
                 return pa.record_batch([texts], names=[config.text_field])
 
-            groups = iter(row_group_windows(pages.metadata, config.text_field))
+            groups = iter(windows)
             pending = deque(decoders.submit(decode, group) for group in islice(groups, decode_workers))
 
             def decoded() -> Iterator[pa.RecordBatch]:
@@ -168,8 +173,9 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
     eos_id = tokenizer.eos_token_id if config.append_eos else None
     available = available_cpu_count()
     workers = min(available, max(1, resolve_map_num_proc(config.num_proc)))
-    # In the full-CPU case give encoding to Rayon's pool; never nest it inside several Python workers.
-    native_parallel = workers > 1 and workers == available
+    # Threads serialize on one native tokenizer, so a budget of all but the reserved CPUs goes to Rayon's pool, which
+    # spans the host; never nest it inside several Python workers.
+    native_parallel = workers > 1 and workers + BAKE_RESERVED_CPUS >= available
     encode_workers = 1 if native_parallel else min(workers, _READ_AHEAD_BATCHES)
     parallel = None if native_parallel else False
     if config.packing_strategy == "bfd":

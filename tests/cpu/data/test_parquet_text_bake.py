@@ -3,6 +3,7 @@
 import errno
 import os
 import stat
+import threading
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -14,6 +15,8 @@ from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocess
 from halo.data.preprocessed.parquet_text import find_parquet_text_source
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
 from halo.data.sources import parquet_pages
+from halo.data.sources.parquet_pages import row_group_windows
+from halo.model_loading.tokenizer_backend import GigatokenDocumentTokenizer
 from tests.common.models import MISTRAL3_119B_MOE, PINNED_REVISIONS, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_config, load_cached_tokenizer
 
@@ -170,6 +173,69 @@ def test_prefetch_stops_when_tokenizer_load_fails(tmp_path, monkeypatch, model_d
     with pytest.raises(OSError, match="tokenizer could not be loaded"):
         run_dataset_preparation(PrepareDatasetArguments(input=str(path), output=str(dest)), config)
     assert not dest.exists()
+
+
+def test_decoders_read_through_their_own_parquet_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(parquet_pages, "_DECODE_WINDOW_BYTES", 4 << 10)
+    monkeypatch.setattr(parquet_text, "available_cpu_count", lambda: 4)
+    path = tmp_path / "corpus.parquet"
+    texts = [f"document {index} " * 9 for index in range(4000)]
+    pq.write_table(pa.table({"text": texts}), path, row_group_size=300, use_dictionary=False, data_page_size=1024)
+    readers = {}
+    read = pq.ParquetFile.read_row_groups
+
+    def record(self, *args, **kwargs):
+        readers.setdefault(id(self), set()).add(threading.get_ident())
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_groups", record)
+    config = PreprocessingConfig(model_name_or_path="unused", mode="text", pack_sequences=True, num_proc=4)
+    source = parquet_text.ParquetTextSource(str(path), ["text"])
+    with parquet_text.prefetch_parquet_text(source, config) as prefetched:
+        rows = [text for batch in prefetched.batches for text in batch.column(0).to_pylist()]
+    assert rows == texts
+    # Page windows of every row group, decoded by several threads that never share a reader.
+    assert len({thread for threads in readers.values() for thread in threads}) > 1
+    assert all(len(threads) == 1 for threads in readers.values())
+
+
+def test_a_row_group_past_the_decode_window_streams_in_bounded_batches(tmp_path, monkeypatch):
+    monkeypatch.setattr(parquet_pages, "_MAX_UNCOMPRESSED_WINDOW", 64 << 10)
+    monkeypatch.setattr(parquet_text, "available_cpu_count", lambda: 4)
+    path = tmp_path / "corpus.parquet"
+    texts = [f"document {index} " * 9 for index in range(40000)]
+    # Version 2 data pages keep the stock reader; the second row group alone decodes past a window.
+    pq.write_table(pa.table({"text": texts}), path, row_group_size=20000, data_page_version="2.0")
+    with pq.ParquetFile(path) as reader:
+        assert parquet_pages.read_text_page_metadata(str(path), reader, "text", 4) is None
+        assert row_group_windows(reader.metadata, "text") is None
+    config = PreprocessingConfig(model_name_or_path="unused", mode="text", pack_sequences=True, num_proc=4)
+    source = parquet_text.ParquetTextSource(str(path), ["text"])
+    with parquet_text.prefetch_parquet_text(source, config) as prefetched:
+        batches = list(prefetched.batches)
+    assert [text for batch in batches for text in batch.column(0).to_pylist()] == texts
+    assert max(batch.num_rows for batch in batches) <= parquet_text._READ_BATCH_ROWS
+
+
+@pytest.mark.parametrize(("available", "workers", "parallel"), [(16, 14, None), (16, 16, None), (16, 4, False)])
+def test_encoding_uses_rayon_for_the_bake_budget(tmp_path, monkeypatch, available, workers, parallel):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(parquet_text, "available_cpu_count", lambda: available)
+    path = tmp_path / "corpus.parquet"
+    pq.write_table(pa.table({"text": ["some text"] * 10}), path)
+    calls = []
+
+    def encode(_tokenizer, _eos, batch, *, parallel, **_kwargs):
+        calls.append(parallel)
+        return pa.array([[1, 2]] * len(batch), type=pa.list_(pa.int32()))
+
+    monkeypatch.setattr(parquet_text, "_encode_batch", encode)
+    tokenizer = GigatokenDocumentTokenizer(None, 0, 3)
+    config = PreprocessingConfig(
+        model_name_or_path="unused", mode="text", pack_sequences=True, packing_strategy="wrapped", num_proc=workers
+    )
+    parquet_text.pack_parquet_text(parquet_text.ParquetTextSource(str(path), ["text"]), tokenizer, config, "train")
+    assert calls == [parallel]
 
 
 if __name__ == "__main__":
