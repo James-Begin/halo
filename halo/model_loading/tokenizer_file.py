@@ -11,9 +11,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import FunctionType
 from typing import Any
 
 import pyarrow as pa
+from transformers.models.auto.tokenization_auto import tokenizer_class_from_name
+from transformers.tokenization_utils_tokenizers import TokenizersBackend
 from transformers.utils import is_mistral_common_available
 
 from halo.model_loading.tokenizer_backend import MAX_SPECIAL_TOKEN_PROBES, PROBE_TEXTS, encode_gigatoken_documents
@@ -44,6 +47,10 @@ _FILE_TOKENIZER_FIELDS = _NAMED_SPECIAL_FIELDS | {
     "processor_class",
     "chat_template",
     "response_template",
+    "response_schema",
+    "padding_side",
+    "errors",
+    "additional_special_tokens",
 }
 # Configuration that changes the encoding unless false.
 _FALSE_FILE_TOKENIZER_FIELDS = frozenset({"add_prefix_space", "fix_mistral_regex", "split_special_tokens"})
@@ -72,14 +79,40 @@ class GigatokenDocumentTokenizer:
         return encode_gigatoken_documents(self.native, texts, cap, eos_id, parallel, keep_empty)
 
 
+def _model_specific_specials(settings: dict) -> dict[str, str]:
+    """Custom ``*_token`` keys, which Transformers adds again as specials like the named ones."""
+    return {
+        key: value
+        for key, value in settings.items()
+        if key.endswith("_token") and key not in _NAMED_SPECIAL_FIELDS and isinstance(value, str)
+    }
+
+
 def _file_specials(settings: dict) -> list[str] | None:
-    """Resolve plain named specials; AddedToken overrides require the full Transformers loader."""
+    """Resolve plain named, extra and model-specific specials; AddedToken overrides require the full Transformers
+    loader."""
     named = [settings.get(key) for key in sorted(_NAMED_SPECIAL_FIELDS)]
-    extra = settings.get("extra_special_tokens") or []
+    extra = settings.get("extra_special_tokens") or settings.get("additional_special_tokens") or []
     extra = list(extra.values()) if isinstance(extra, dict) else extra  # a dict names model-specific specials
     if not isinstance(extra, list) or not all(isinstance(value, (str, type(None))) for value in (*named, *extra)):
         return None
-    return list(dict.fromkeys(value for value in (*named, *extra) if value))
+    model_specific = _model_specific_specials(settings).values()
+    return list(dict.fromkeys(value for value in (*named, *extra, *model_specific) if value))
+
+
+def _rebuilt_pipeline(settings: dict) -> str | None:
+    """The Tokenizers JSON of the pipeline a ``TokenizersBackend`` subclass builds in its constructor, on a stand-in
+    vocabulary; ``None`` for a class that overrides anything else or names a special token the config does not."""
+    cls = tokenizer_class_from_name(settings["tokenizer_class"])
+    methods = (FunctionType, property, classmethod, staticmethod)
+    overrides = {key for key, value in vars(cls or object).items() if isinstance(value, methods)}
+    if cls is None or cls.__bases__ != (TokenizersBackend,) or overrides != {"__init__"}:
+        return None
+    tokenizer = cls(**{key: value for key, value in settings.items() if key != "added_tokens_decoder"})
+    # A constructor default the config leaves out (Qwen2Tokenizer's eos_token) is a special the file never names.
+    if any(getattr(tokenizer, key) != settings.get(key) for key in _NAMED_SPECIAL_FIELDS):
+        return None
+    return tokenizer.backend_tokenizer.to_str()
 
 
 class UnsupportedFileDocumentTokenizer(ValueError):
@@ -88,13 +121,13 @@ class UnsupportedFileDocumentTokenizer(ValueError):
 
 @contextmanager
 def _load_document_encoders(
-    payload: bytes, eos: str | None, specials: list[str], added: dict, probes: list[str]
+    payload: bytes, eos: str | None, specials: list[str], added: dict, probes: list[str], rebuilt: str | None
 ) -> Iterator[tuple[Any, Callable[[], dict | None]]]:
     """Build both parsers concurrently from identical bytes; their constructors hold the GIL."""
     script = Path(__file__).with_name("tokenizer_file_reference.py")
     # A seekable input lets the child read the whole snapshot while the native call holds the GIL.
     with tempfile.TemporaryFile() as snapshot, tempfile.TemporaryFile() as output:
-        snapshot.write(json.dumps((eos, specials, added, probes)).encode() + b"\n")
+        snapshot.write(json.dumps((eos, specials, added, probes, rebuilt)).encode() + b"\n")
         snapshot.write(payload)
         snapshot.seek(0)
         command = [sys.executable, str(script)]
@@ -132,22 +165,26 @@ def open_file_document_tokenizer(directory: str) -> Iterator[GigatokenDocumentTo
     if (
         # Transformers reads these legacy files only without an added_tokens_decoder.
         (added is None and any((path / name).exists() for name in ("added_tokens.json", "special_tokens_map.json")))
-        or settings.get("tokenizer_class") not in _FILE_TOKENIZER_CLASSES
+        or not isinstance(settings.get("tokenizer_class"), str)
         or settings.get("backend") not in (None, "tokenizers")
-        or settings.keys() - _FILE_TOKENIZER_FIELDS - _FALSE_FILE_TOKENIZER_FIELDS
+        or settings.keys()
+        - _FILE_TOKENIZER_FIELDS
+        - _FALSE_FILE_TOKENIZER_FIELDS
+        - _model_specific_specials(settings).keys()
         or any(settings.get(key) for key in _FALSE_FILE_TOKENIZER_FIELDS)
         or not isinstance(added, (dict, type(None)))
     ):
         yield None
         return
     specials = _file_specials(settings)
-    if specials is None:
+    rebuilt = None if settings["tokenizer_class"] in _FILE_TOKENIZER_CLASSES else _rebuilt_pipeline(settings)
+    if specials is None or (rebuilt is None and settings["tokenizer_class"] not in _FILE_TOKENIZER_CLASSES):
         yield None
         return
 
     probes = [*PROBE_TEXTS, " text between ".join(specials[:MAX_SPECIAL_TOKEN_PROBES])]
     eos = settings.get("eos_token")
-    with _load_document_encoders(model_file.read_bytes(), eos, specials, added or {}, probes) as (
+    with _load_document_encoders(model_file.read_bytes(), eos, specials, added or {}, probes, rebuilt) as (
         native,
         reference_result,
     ):

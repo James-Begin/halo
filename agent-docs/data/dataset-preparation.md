@@ -278,8 +278,9 @@ directly, writing Gigatoken's native token buffers to Arrow without Python lists
 groups of pages, or else the file's row groups, in parallel; packing preserves source order across them. When the
 bake can use all available CPUs, Gigatoken parallelizes encoding in its native thread pool instead of using
 multiple Python workers. Plain local `tokenizer.json` assets load directly, and their IDs are checked against
-Hugging Face Tokenizers before the bake is published; tokenizer overrides or a selected Tekken backend use
-Transformers. Best-fit decreasing packing copies token spans after ordering and truncation, then adds EOS where it
+Hugging Face Tokenizers before the bake is published. That covers a tokenizer class that only rebuilds the file's
+pipeline in its constructor (`GemmaTokenizer`, `Qwen2Tokenizer`) once the pipeline it builds and the added tokens it
+keeps match the file's; tokenizer overrides or a selected Tekken backend use Transformers. Best-fit decreasing packing copies token spans after ordering and truncation, then adds EOS where it
 fits. Only the packed rows pass through scratch, and when they fit in one output shard the artifact reuses that
 Arrow file if scratch and the output share a filesystem and file access attributes. An input that needs feature
 decoding or a random train/test split uses the dataset loader.

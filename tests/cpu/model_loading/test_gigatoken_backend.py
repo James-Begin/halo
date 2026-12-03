@@ -12,6 +12,7 @@ import pytest
 from datasets import Dataset
 from huggingface_hub import try_to_load_from_cache
 from PIL import Image
+from transformers import AutoTokenizer
 
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -127,6 +128,46 @@ def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_p
     (tmp_path / "tokenizer.json").write_text(json.dumps(model), encoding="utf-8")
     with pytest.raises(UnsupportedFileDocumentTokenizer):
         _file_tokenizer(tmp_path)
+
+
+def test_file_document_tokenizer_checks_a_rebuilt_pipeline(tmp_path):
+    """Qwen2Tokenizer rebuilds its pipeline from the file's vocabulary and merges, and adds back only the configured
+    tokens: the direct build must match what the class builds."""
+    pytest.importorskip("gigatoken")
+    hf_tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        cached = try_to_load_from_cache(QWEN3_0_6B, name)
+        assert isinstance(cached, str)
+        shutil.copyfile(cached, tmp_path / name)
+    assert json.loads((tmp_path / "tokenizer_config.json").read_text())["tokenizer_class"] == "Qwen2Tokenizer"
+    texts = ["a document with words", " 東京🚀\u00e9", "<|im_start|>user<think>x</think>"]
+    with open_file_document_tokenizer(str(tmp_path)) as tokenizer:
+        assert tokenizer is not None
+        actual = tokenizer.encode_document_ids(texts, 64, None, parallel=False)
+        assert actual.to_pylist() == hf_tokenizer(texts, add_special_tokens=False)["input_ids"]
+
+    original = (tmp_path / "tokenizer.json").read_text()
+    pipeline = json.loads(original)
+    pipeline["normalizer"] = None
+    (tmp_path / "tokenizer.json").write_text(json.dumps(pipeline), encoding="utf-8")
+    with pytest.raises(UnsupportedFileDocumentTokenizer):
+        _file_tokenizer(tmp_path)
+
+    # The class keeps no added token its configuration does not name.
+    pipeline = json.loads(original)
+    last = pipeline["added_tokens"][-1]
+    pipeline["added_tokens"].append({**last, "id": last["id"] + 1, "content": "<|unconfigured|>"})
+    (tmp_path / "tokenizer.json").write_text(json.dumps(pipeline), encoding="utf-8")
+    with pytest.raises(UnsupportedFileDocumentTokenizer):
+        _file_tokenizer(tmp_path)
+
+    # Without an eos_token the class supplies its own, which the direct loader would never append.
+    (tmp_path / "tokenizer.json").write_text(original, encoding="utf-8")
+    settings = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    del settings["eos_token"]
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(settings), encoding="utf-8")
+    assert AutoTokenizer.from_pretrained(str(tmp_path)).eos_token == "<|endoftext|>"
+    assert _file_tokenizer(tmp_path) is None
 
 
 def _file_tokenizer(directory):
