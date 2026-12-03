@@ -7,7 +7,6 @@ import logging
 import os
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 
@@ -317,7 +316,7 @@ def _bake_parquet_text(
         or getattr(hf_config, "model_name", None) in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
     ):
         try:
-            write(open_file_document_tokenizer(config.model_name_or_path, verify_before_use=False))
+            write(open_file_document_tokenizer(config.model_name_or_path))
         except UnsupportedFileDocumentTokenizer:
             shutil.rmtree(staged, ignore_errors=True)
         else:
@@ -392,13 +391,10 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 require_declared_columns({"train": stream}, config, args.input)
                 _bake_parquet_text(stream, config, hf_config, staged, scratch)
             else:
-                # Join the source loader before starting any map workers.
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    source = pool.submit(load_input_dataset, args)
-                    tokenizer = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-                    dataset = source.result()
+                tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+                dataset = load_input_dataset(args)
                 require_declared_columns(dataset, config, args.input)
-                bake(dataset, tokenizer, config, staged, scratch)
+                bake(dataset, tokenizer_or_processor, config, staged, scratch)
             if output_type == "local":
                 publish_local_output(staged, destination)
         except BaseException:

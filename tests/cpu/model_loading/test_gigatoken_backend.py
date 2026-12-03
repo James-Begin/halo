@@ -21,7 +21,7 @@ from halo.model_loading.tokenizer_backend import (
     TOKENIZER_BACKENDS,
     GigatokenTokenizerProxy,
     install_processor_backend,
-    load_file_document_tokenizer,
+    open_file_document_tokenizer,
     resolve_tokenizer_backend,
 )
 from halo.model_loading.tokenizer_setup import configure_run_tokenizer
@@ -75,34 +75,39 @@ def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_p
     tekken = tmp_path / "tekken.json"
     tekken.touch()
     monkeypatch.setattr(tb, "is_mistral_common_available", lambda: True)
-    assert load_file_document_tokenizer(str(tmp_path)) is None
+    assert _file_tokenizer(tmp_path) is None
     monkeypatch.setattr(tb, "is_mistral_common_available", lambda: False)
 
-    tokenizer = load_file_document_tokenizer(str(tmp_path))
-    assert tokenizer is not None
-    assert len(tokenizer) == len(hf_tokenizer)
-    assert tokenizer.eos_token_id == hf_tokenizer.eos_token_id
     texts = ["a document with words", " 東京🚀", "[INST] example", " \\n"]
-    actual = tokenizer.encode_document_ids(texts, 3, tokenizer.eos_token_id, parallel=False)
     expected = [
         hf_tokenizer(text, add_special_tokens=False)["input_ids"][:3] + [hf_tokenizer.eos_token_id] for text in texts
     ]
-    assert actual.to_pylist() == expected
-    clipped = tokenizer.encode_document_ids(pa.array(texts[:2] + [""]), 3, None, parallel=False)
-    assert clipped.to_pylist() == [ids[:-1] for ids in expected[:2]]
-    empty_documents = tokenizer.encode_document_ids(texts, 0, None, parallel=False, keep_empty=True)
-    assert empty_documents.to_pylist() == [[] for _ in texts]
+    with open_file_document_tokenizer(str(tmp_path)) as tokenizer:
+        assert tokenizer is not None
+        assert len(tokenizer) == len(hf_tokenizer)
+        assert tokenizer.eos_token_id == hf_tokenizer.eos_token_id
+        actual = tokenizer.encode_document_ids(texts, 3, tokenizer.eos_token_id, parallel=False)
+        assert actual.to_pylist() == expected
+        clipped = tokenizer.encode_document_ids(pa.array(texts[:2] + [""]), 3, None, parallel=False)
+        assert clipped.to_pylist() == [ids[:-1] for ids in expected[:2]]
+        empty_documents = tokenizer.encode_document_ids(texts, 0, None, parallel=False, keep_empty=True)
+        assert empty_documents.to_pylist() == [[] for _ in texts]
 
     settings_path = tmp_path / "tokenizer_config.json"
     settings = json.loads(settings_path.read_bytes())
     settings["split_special_tokens"] = True
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
-    assert load_file_document_tokenizer(str(tmp_path)) is None
+    assert _file_tokenizer(tmp_path) is None
 
     del settings["split_special_tokens"]
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
     (tmp_path / "added_tokens.json").write_text('{"legacy special": 131072}', encoding="utf-8")
-    assert load_file_document_tokenizer(str(tmp_path)) is None
+    assert _file_tokenizer(tmp_path) is None
+
+
+def _file_tokenizer(directory):
+    with open_file_document_tokenizer(str(directory)) as tokenizer:
+        return tokenizer
 
 
 def test_vlm_processor_backend_parity():
@@ -223,32 +228,6 @@ def test_tokenize_dataset_backend_parity(mode):
 
     assert results["gigatoken"]["input_ids"] == results["hf"]["input_ids"]
     assert results["gigatoken"] == results["hf"], "the backends baked different columns"
-
-
-@pytest.mark.parametrize(("pack", "eos"), [(True, True), (False, False), (False, True)])
-def test_native_raw_text_matches_hf_across_document_boundaries(monkeypatch, tmp_path, pack, eos):
-    pytest.importorskip("gigatoken")
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
-    texts = [None, "", "  ", "東京 🚀\n", "a document longer than one token", "<|im_end|>"]
-    dataset = Dataset.from_dict({"text": texts})
-    tokenizer = load_cached_tokenizer(MODEL_NAME)
-    knobs = {
-        "model_name_or_path": MODEL_NAME,
-        "mode": "text",
-        "pack_sequences": pack,
-        "append_eos": eos,
-        "max_length": 1,
-        "num_proc": 1,
-    }
-    monkeypatch.delenv("HALO_RAW_TEXT_GIGATOKEN", raising=False)
-    expected = tokenize_dataset(dataset, tokenizer, PreprocessingConfig(**knobs))
-    monkeypatch.setenv("HALO_RAW_TEXT_GIGATOKEN", "1")
-    config = PreprocessingConfig(**knobs)
-    assert config.tokenizer_backend == "gigatoken"
-    assert PreprocessingConfig(model_name_or_path=MODEL_NAME).tokenizer_backend == "hf"
-    actual = tokenize_dataset(dataset, tokenizer, config)
-    assert actual.features == expected.features
-    assert actual[:] == expected[:]
 
 
 class _FakeGigatoken:

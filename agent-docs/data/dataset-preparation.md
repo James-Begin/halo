@@ -84,7 +84,7 @@ and last 64 rows raises when every label is `-100`.
 
 `--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
 
-Raw-text bakes using Gigatoken write its native token buffers to Arrow without building Python lists of token IDs. To opt in without changing a recipe, set `HALO_RAW_TEXT_GIGATOKEN=1`; the artifact records `tokenizer_backend: gigatoken`.
+To use Gigatoken for raw-text bakes without changing a recipe, set `HALO_RAW_TEXT_GIGATOKEN=1`; the artifact records `tokenizer_backend: gigatoken`.
 
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
@@ -267,28 +267,26 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-The raw-text map encodes batches and drops rejected documents before writing token IDs. It writes attention
-masks for unpacked output; the packer does not use them.
-Other modes filter after tokenization. The tool writes intermediate datasets to a
+Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 
 A packed Gigatoken bake of a local Parquet string column with no requested test split streams that column
-directly. The reader decodes independent groups of pages in parallel where the file layout permits and otherwise
-uses Arrow's normal reader. Packing preserves source order across decode boundaries. When the bake can use all
-available CPUs, Gigatoken parallelizes encoding in its native thread pool instead of using multiple Python workers.
-Plain local `tokenizer.json` assets can load directly; their IDs are checked against Hugging Face Tokenizers before
-the bake is published. Tokenizer overrides or a selected Tekken backend use Transformers. Best-fit decreasing
-packing copies token spans after ordering and truncation, then adds EOS where it fits.
-Only the packed rows pass through scratch.
-When those rows fit in one output shard, the artifact can reuse the Arrow file if scratch and the output
-share a filesystem and file access attributes. An input that
-needs feature decoding or a random train/test split uses the dataset loader.
+directly, writing Gigatoken's native token buffers to Arrow without Python lists. The reader decodes independent
+groups of pages, or else the file's row groups, in parallel; packing preserves source order across them. When the
+bake can use all available CPUs, Gigatoken parallelizes encoding in its native thread pool instead of using
+multiple Python workers. Plain local `tokenizer.json` assets load directly, and their IDs are checked against
+Hugging Face Tokenizers before the bake is published; tokenizer overrides or a selected Tekken backend use
+Transformers. Best-fit decreasing packing copies token spans after ordering and truncation, then adds EOS where it
+fits. Only the packed rows pass through scratch, and when they fit in one output shard the artifact reuses that
+Arrow file if scratch and the output share a filesystem and file access attributes. An input that needs feature
+decoding or a random train/test split uses the dataset loader.
 
-For scratch maps and packing on `fork`, workers inherit the tokenizer and input tables. On other process
-start methods the callable is serialized once per map, not once per worker task.
+A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
+`halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
+rows and 50 s as packed text.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

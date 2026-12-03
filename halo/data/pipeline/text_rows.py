@@ -4,8 +4,7 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
-import pyarrow as pa
-from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -20,7 +19,6 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
-from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
 from halo.models.introspection.context_window import is_bounded_length
 
 _TEXT_RENDER_KNOBS = (
@@ -154,52 +152,31 @@ def build_chat_row_processor(
     return process_row
 
 
-def _encode_document_ids(
-    valid: list[str], tokenizer: PreTrainedTokenizer, cap: int | None, eos_id: int | None
-) -> pa.ListArray:
-    if type(tokenizer) is GigatokenTokenizerProxy:
-        return tokenizer.encode_document_ids(valid, cap, eos_id)
-    if type(tokenizer) is PreTrainedTokenizerFast:
-        backend = tokenizer.backend_tokenizer
-        backend.no_padding()
-        backend.no_truncation()
-        backend.encode_special_tokens = tokenizer.split_special_tokens
-        encoded = (result.ids for result in backend.encode_batch_fast(valid, add_special_tokens=False))
-    elif valid and getattr(tokenizer, "is_fast", False):
-        encoded = tokenizer(valid, add_special_tokens=False, truncation=False, return_attention_mask=False)[
-            "input_ids"
-        ]
-    else:
-        encoded = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in valid]
-    input_ids = []
-    for ids in encoded:
-        if cap is not None and len(ids) > cap:
-            ids = ids[:cap]
-        if eos_id is not None:
-            ids.append(eos_id)
-        if ids:
-            input_ids.append(ids)
-    return pa.array(input_ids, type=pa.list_(pa.int32()))
-
-
-def build_text_batch_processor(
+def build_text_row_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-    include_attention_mask: bool = True,
-) -> Callable[[dict[str, list]], pa.Table]:
-    """Encode raw documents together, leaving packed overflow to the packing strategy."""
-    eos_id = tokenizer.eos_token_id if append_eos else None
-    cap = max_length - (eos_id is not None) if truncate else None
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
+    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
+    keeps it, ``bfd`` drops it)."""
+    eos_id = tokenizer.eos_token_id
 
-    def process_batch(batch: dict[str, list]) -> pa.Table:
-        valid = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
-        tokens = _encode_document_ids(valid, tokenizer, cap, eos_id)
-        if not include_attention_mask:
-            return pa.table({"input_ids": tokens})
-        mask = pa.ListArray.from_arrays(tokens.offsets, pa.repeat(pa.scalar(1, pa.int8()), len(tokens.values)))
-        return pa.table({"input_ids": tokens, "attention_mask": mask})
+    def process_row(row: dict[str, Any]) -> dict[str, Any]:
+        text = row.get(text_field)
+        if not isinstance(text, str) or not text:
+            return build_rejection_row()
+        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
+        add_eos = append_eos and eos_id is not None
+        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+        if truncate:
+            cap = max_length - 1 if add_eos else max_length
+            if len(ids) > cap:
+                ids = ids[:cap]
+        if add_eos:
+            ids = ids + [eos_id]
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
 
-    return process_batch
+    return process_row

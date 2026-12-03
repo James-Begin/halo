@@ -13,7 +13,6 @@ from collections.abc import Callable
 from typing import Any
 
 import datasets
-import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -41,7 +40,6 @@ logger = logging.getLogger(__name__)
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
-_scratch_callables: dict[str, Callable] = {}
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -133,10 +131,6 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
         )
 
 
-def _call_inherited(key: str, *args, **kwargs):
-    return _scratch_callables[key](*args, **kwargs)
-
-
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
     """The bare callable a :class:`_PickledOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
     return ForkingPickler.loads(payload)
@@ -160,22 +154,6 @@ class _PickledOnceCallable:
             # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
             self._payload = bytes(ForkingPickler.dumps(self._fn))
         return _load_map_callable, (self._payload, self._cache_key)
-
-
-@contextlib.contextmanager
-def _worker_callable(fn: Callable, cache_key: str, num_proc: int, fn_kwargs: dict | None = None):
-    if not _maps_in_workers(num_proc) or inspect.iscoroutinefunction(fn):
-        yield functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
-    elif _scratch_cache_dir is not None and multiprocess.get_start_method() == "fork":
-        # The fresh pool inherits the callable. Do not send the tokenizer or Arrow table through its task pipe.
-        key = uuid.uuid4().hex
-        _scratch_callables[key] = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
-        try:
-            yield functools.partial(_call_inherited, key)
-        finally:
-            del _scratch_callables[key]
-    else:
-        yield _PickledOnceCallable(fn, fn_kwargs, cache_key)
 
 
 def _remove_columns_by_split(
@@ -235,12 +213,11 @@ def _cached_map_or_filter(
             f"op's own num_proc parameter."
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
-    # Scratch maps have no readers after this operation. A fresh name avoids hashing the entire tokenizer.
-    cache_file_name = (
-        f"cache-{uuid.uuid4().hex}.arrow"
-        if _scratch_cache_dir is not None
-        else map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
-    )
+    cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
+    # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
+    # datasets' map and filter pick their async path off the callable they are handed.
+    if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
+        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
 
     run_operation = getattr(dataset, operation)
     if operation == "map" and isinstance(dataset, DatasetDict):
@@ -249,14 +226,8 @@ def _cached_map_or_filter(
             run_operation = functools.partial(_map_with_columns_by_split, dataset)
             op_kwargs = {**op_kwargs, "remove_columns": by_split}
 
-    fn_kwargs = op_kwargs.pop("fn_kwargs", None)
-
-    def apply(**kwargs):
-        with _worker_callable(fn, cache_file_name, num_proc, fn_kwargs) as process:
-            return run_operation(process, desc=desc, **op_kwargs, **kwargs)
-
     return coordinated_dataset_operation(
-        apply,
+        lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
         dataset=dataset,
         operation_name=operation_name,
         num_proc=num_proc,
@@ -453,15 +424,15 @@ def coordinated_map_and_filter(
 
 
 def pack_document_batch(documents: pa.Table, seq_length: int, strategy: str) -> pa.Table:
+    """One ``PACK_BATCH_ROWS``-row batch packed alone, as in TRL's map."""
     return _TRL_PACKERS[strategy](documents, seq_length)
 
 
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Pack each source batch alone, independent of worker boundaries."""
+    """Packed rows of each ``PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
+    packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables(
-        [pack_document_batch(rows[start : start + PACK_BATCH_ROWS], seq_length, strategy) for start in starts]
-    )
+    return pa.concat_tables([packer(rows[start : start + PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
 def coordinated_pack(
@@ -487,19 +458,15 @@ def coordinated_pack(
     pack = functools.partial(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
     )
+    if _maps_in_workers(num_proc):
+        pack = _PickledOnceCallable(pack, None, cache_file_name)
 
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        with _worker_callable(pack, cache_file_name, num_proc) as process:
-            return batch_starts.with_format("arrow").map(
-                process,
-                batched=True,
-                batch_size=1,
-                remove_columns=["batch_start"],
-                desc=operation_name,
-                **operation_kwargs,
-            )
+        return batch_starts.with_format("arrow").map(
+            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
+        )
 
     packed = coordinated_dataset_operation(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name

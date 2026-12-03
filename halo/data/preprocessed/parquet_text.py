@@ -10,8 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
-from queue import SimpleQueue
-from threading import Event, Semaphore
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -27,7 +25,7 @@ from halo.data.pipeline.coordinated_map import (
 from halo.data.pipeline.document_packing import pack_bfd_documents
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.sources.parquet_pages import read_text_page_metadata
+from halo.data.sources.parquet_pages import read_text_page_metadata, row_group_windows
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_backend import (
@@ -75,82 +73,46 @@ def find_parquet_text_source(
     return ParquetTextSource(key, schema.names)
 
 
-def _read_parquet_batches(
-    batches: Iterator[pa.RecordBatch],
-    queue: SimpleQueue[pa.RecordBatch | BaseException | None],
-    slots: Semaphore,
-    done: Event,
-) -> None:
-    try:
-        while True:
-            slots.acquire()
-            if done.is_set():
-                return
-            batch = next(batches, None)
-            queue.put(batch)
-            if batch is None:
-                return
-    except BaseException as exc:
-        queue.put(exc)
-
-
-def _prefetched_batches(
-    queue: SimpleQueue[pa.RecordBatch | BaseException | None], slots: Semaphore
-) -> Iterator[pa.RecordBatch]:
-    while (batch := queue.get()) is not None:
-        if isinstance(batch, BaseException):
-            raise batch
-        slots.release()
-        yield batch
-
-
 def _parquet_batches(reader: pq.ParquetFile, config: PreprocessingConfig) -> Iterator[pa.RecordBatch]:
     return reader.iter_batches(batch_size=_READ_BATCH_ROWS, columns=[config.text_field], use_threads=False)
 
 
 @contextmanager
 def prefetch_parquet_text(source: ParquetTextSource, config: PreprocessingConfig) -> Iterator[ParquetTextSource]:
-    """Keep bounded, source-ordered Parquet reads ahead of tokenizer setup and encoding."""
+    """Decode source-ordered windows ahead of tokenizer setup and encoding: independent page groups of one large row
+    group where the layout permits, else runs of the file's own row groups. A lone row group is read in bounded
+    batches."""
     workers = min(available_cpu_count(), max(1, resolve_map_num_proc(config.num_proc)))
     with pq.ParquetFile(source.path, memory_map=True) as reader:
         metadata = read_text_page_metadata(source.path, reader, config.text_field, workers)
-        if metadata is not None:
-            decode_workers = min(workers, 8)
-            with (
-                pq.ParquetFile(source.path, metadata=metadata, memory_map=True) as pages,
-                ThreadPoolExecutor(max_workers=decode_workers) as decoders,
-            ):
-
-                def decode(index: int) -> pa.RecordBatch:
-                    chunks = pages.read_row_group(index, use_threads=False).column(0)
-                    texts = chunks.chunk(0) if chunks.num_chunks == 1 else chunks.combine_chunks()
-                    return pa.record_batch([texts], names=[config.text_field])
-
-                indexes = iter(range(metadata.num_row_groups))
-                pending = deque(decoders.submit(decode, index) for index in islice(indexes, decode_workers))
-
-                def windows() -> Iterator[pa.RecordBatch]:
-                    for index in indexes:
-                        batch = pending.popleft().result()
-                        pending.append(decoders.submit(decode, index))
-                        yield batch
-                    while pending:
-                        yield pending.popleft().result()
-
-                yield ParquetTextSource(source.path, source.column_names, reader, windows())
+        if metadata is None and (workers < 2 or reader.num_row_groups < 2):
+            yield ParquetTextSource(source.path, source.column_names, reader, _parquet_batches(reader, config))
             return
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            batches = _parquet_batches(reader, config)
-            queue: SimpleQueue[pa.RecordBatch | BaseException | None] = SimpleQueue()
-            slots = Semaphore(_READ_AHEAD_BATCHES)
-            done = Event()
-            task = pool.submit(_read_parquet_batches, batches, queue, slots, done)
-            try:
-                yield ParquetTextSource(source.path, source.column_names, reader, _prefetched_batches(queue, slots))
-            finally:
-                done.set()
-                slots.release()
-                task.result()
+        decode_workers = min(workers, 8)
+        windows = (
+            nullcontext(reader)
+            if metadata is None
+            else pq.ParquetFile(source.path, metadata=metadata, memory_map=True)
+        )
+        with windows as pages, ThreadPoolExecutor(max_workers=decode_workers) as decoders:
+
+            def decode(indexes: list[int]) -> pa.RecordBatch:
+                chunks = pages.read_row_groups(indexes, columns=[config.text_field], use_threads=False).column(0)
+                texts = chunks.chunk(0) if chunks.num_chunks == 1 else chunks.combine_chunks()
+                return pa.record_batch([texts], names=[config.text_field])
+
+            groups = iter(row_group_windows(pages.metadata, config.text_field))
+            pending = deque(decoders.submit(decode, group) for group in islice(groups, decode_workers))
+
+            def decoded() -> Iterator[pa.RecordBatch]:
+                for group in groups:
+                    batch = pending.popleft().result()
+                    pending.append(decoders.submit(decode, group))
+                    yield batch
+                while pending:
+                    yield pending.popleft().result()
+
+            yield ParquetTextSource(source.path, source.column_names, reader, decoded())
 
 
 def _ordered_batches(pool: ThreadPoolExecutor, fn, batches: Iterable, limit: int) -> Iterator:

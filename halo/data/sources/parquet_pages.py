@@ -256,3 +256,20 @@ def read_text_page_metadata(path: str, reader: pq.ParquetFile, name: str, worker
         (4, _LIST, _list(_STRUCT, [_row_group(window, field_name) for window in windows])),
     )
     return pq.read_metadata(pa.BufferReader(b"PAR1" + footer + struct.pack("<I", len(footer)) + b"PAR1"))
+
+
+def row_group_windows(metadata: pq.FileMetaData, name: str) -> list[list[int]]:
+    """Consecutive row groups merged up to a decode window of ``name``'s compressed bytes, so a file of many small
+    row groups is not encoded in as many small calls."""
+    schema = metadata.schema
+    leaf = next(i for i in range(len(schema)) if schema.column(i).path == name)
+    windows: list[list[int]] = []
+    size = 0
+    for index in range(metadata.num_row_groups):
+        column_size = metadata.row_group(index).column(leaf).total_compressed_size
+        if not windows or size + column_size > _DECODE_WINDOW_BYTES:
+            windows.append([])
+            size = 0
+        windows[-1].append(index)
+        size += column_size
+    return windows

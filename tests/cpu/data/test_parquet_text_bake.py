@@ -46,15 +46,17 @@ def test_streamed_rows_match_the_eager_artifact(tmp_path, monkeypatch, model_dir
     texts = [None, ""] * 2050 + [" 東京🚀", "abc\x00def", None, "x" * 128, "<|im_end|> [INST]", " ", "\n"] * 211
     table = pa.table({"body": pa.array(texts, type=pa.large_string()), "labels": [17] * len(texts)})
     parquet = tmp_path / "corpus.parquet"
+    # Several decode windows, of pages or of row groups; rejection must not reset the pack boundaries.
+    monkeypatch.setattr(parquet_pages, "_DECODE_WINDOW_BYTES", 4 << 10)
     if workers > 1 and strategy == "bfd":
-        # Force several page windows from one row group; rejection must not reset the pack boundaries.
-        monkeypatch.setattr(parquet_pages, "_DECODE_WINDOW_BYTES", 4 << 10)
         pq.write_table(table, parquet, use_dictionary=False, data_page_size=1024, write_batch_size=64)
         with pq.ParquetFile(parquet) as reader:
             windows = parquet_pages.read_text_page_metadata(str(parquet), reader, "body", workers)
         assert windows is not None and windows.num_row_groups > 1
     else:
         pq.write_table(table, parquet, row_group_size=117)
+        with pq.ParquetFile(parquet) as reader:
+            assert 1 < len(parquet_pages.row_group_windows(reader.metadata, "body")) < reader.num_row_groups
     results = []
     source = f"file://{parquet}"
     for name, backend in (("eager", "hf"), ("stream", "gigatoken")):

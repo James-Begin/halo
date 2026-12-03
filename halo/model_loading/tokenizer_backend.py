@@ -164,10 +164,9 @@ def _load_document_encoders(
 
 
 @contextmanager
-def open_file_document_tokenizer(
-    directory: str, *, verify_before_use: bool = True
-) -> Iterator[GigatokenDocumentTokenizer | None]:
-    """Verify before use, or on exit when the caller keeps every result staged until then."""
+def open_file_document_tokenizer(directory: str) -> Iterator[GigatokenDocumentTokenizer | None]:
+    """Build Gigatoken straight from ``tokenizer.json`` for a plain tokenizer, ``None`` otherwise. Its IDs are checked
+    against Hugging Face Tokenizers on exit, so the caller must keep every result staged until then."""
     path = Path(directory)
     model_file = path / "tokenizer.json"
     config_file = path / "tokenizer_config.json"
@@ -197,45 +196,27 @@ def open_file_document_tokenizer(
     probes = [*_PROBE_TEXTS, " text between ".join(specials[:_MAX_SPECIAL_TOKEN_PROBES])]
     eos = settings.get("eos_token")
     with _load_document_encoders(model_file.read_bytes(), eos, specials, probes) as (native, reference_result):
-
-        def verify() -> dict | None:
-            reference = reference_result()
-            # These few probes need neither the native batch scheduler nor its separate serial worker cache.
-            if reference is not None and [native.encode(text).tolist() for text in probes] != reference["probes"]:
-                raise ValueError(
-                    f"gigatoken backend diverges from the HF tokenizer ({directory}) on a raw-text probe."
-                )
-            return reference
-
-        if verify_before_use:
-            reference = verify()
-            if reference is None:
-                yield None
-            else:
-                yield GigatokenDocumentTokenizer(native, reference["eos_id"], reference["vocabulary"])
-            return
-
         ids = native.encode(eos) if eos is not None else ()
         eos_id = int(ids[0]) if len(ids) == 1 else None
         vocabulary = native.vocab_size
 
-        def verify_staged() -> None:
-            reference = verify()
+        def verify() -> None:
+            reference = reference_result()
             if reference is None or reference["eos_id"] != eos_id or reference["vocabulary"] != vocabulary:
                 raise UnsupportedFileDocumentTokenizer(directory)
+            # These few probes need neither the native batch scheduler nor its separate serial worker cache.
+            if [native.encode(text).tolist() for text in probes] != reference["probes"]:
+                raise ValueError(
+                    f"gigatoken backend diverges from the HF tokenizer ({directory}) on a raw-text probe."
+                )
 
         try:
             yield GigatokenDocumentTokenizer(native, eos_id, vocabulary)
         except Exception:
-            verify_staged()  # If the direct loader was ineligible, retry even if the unverified bake failed first.
+            verify()  # If the direct loader was ineligible, retry even if the unverified bake failed first.
             raise
         else:
-            verify_staged()
-
-
-def load_file_document_tokenizer(directory: str) -> GigatokenDocumentTokenizer | None:
-    with open_file_document_tokenizer(directory) as tokenizer:
-        return tokenizer
+            verify()
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -248,8 +229,9 @@ def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
 
 
 class GigatokenTokenizerProxy:
-    """Encode through Gigatoken with the wrapped HF type for ``isinstance``. Spawned workers rebuild the encoder
-    on first use; a fork inherits it."""
+    """Stand-in for an HF tokenizer encoding via gigatoken. Only ``__call__`` and ``encode_document_ids`` reach Rust;
+    ``__class__`` reports the wrapped type so ``isinstance`` checks behave. The backend is dropped on pickling and
+    rebuilt lazily in map workers."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
         if gigatoken is None:
@@ -257,7 +239,6 @@ class GigatokenTokenizerProxy:
                 "tokenizer_backend='gigatoken' requires the gigatoken package. "
                 "Install the extra: uv pip install 'halo[gigatoken]'."
             )
-        # Both interfaces share one encoder; only the wrapped HF tokenizer travels to spawned workers.
         object.__setattr__(self, "_wrapped", tokenizer)
         self._load_encoder()
 

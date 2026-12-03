@@ -136,6 +136,7 @@ def _tokenize_splits(
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
 ) -> dict[str, Dataset]:
+    tokenize = tokenize_vlm_dataset if config.is_vlm else tokenize_dataset
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
@@ -143,17 +144,7 @@ def _tokenize_splits(
         if isinstance(split_data, ParquetTextSource):
             tokenized[split] = pack_parquet_text(split_data, tokenizer_or_processor, config, split)
             continue
-        if config.is_vlm:
-            rows = tokenize_vlm_dataset(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
-        else:
-            rows = tokenize_dataset(
-                split_data,
-                tokenizer_or_processor,
-                config,
-                split,
-                eos_token_ids=eos_token_ids,
-                for_packing=config.pack_sequences,
-            )
+        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
             rows = coordinated_pack(
                 rows,
