@@ -24,7 +24,7 @@ from halo.model_loading.tokenizer_backend import (
     install_processor_backend,
     resolve_tokenizer_backend,
 )
-from halo.model_loading.tokenizer_file import open_file_document_tokenizer
+from halo.model_loading.tokenizer_file import UnsupportedFileDocumentTokenizer, open_file_document_tokenizer
 from halo.model_loading.tokenizer_setup import configure_run_tokenizer
 from tests.common.models import MISTRAL3_119B_MOE, PINNED_REVISIONS, QWEN2_5_VL_3B, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_processor, load_cached_tokenizer
@@ -104,6 +104,29 @@ def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_p
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
     (tmp_path / "added_tokens.json").write_text('{"legacy special": 131072}', encoding="utf-8")
     assert _file_tokenizer(tmp_path) is None
+
+    # With an added_tokens_decoder Transformers ignores the legacy files, and adds the decoder's tokens again.
+    first = json.loads((tmp_path / "tokenizer.json").read_text())["added_tokens"][0]
+    entry = {field: first[field] for field in ("content", "single_word", "lstrip", "rstrip", "normalized", "special")}
+    settings.update(tokenizer_class="PreTrainedTokenizerFast", added_tokens_decoder={str(first["id"]): entry})
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    assert _file_tokenizer(tmp_path) is not None
+    entry["lstrip"] = not entry["lstrip"]
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    with pytest.raises(UnsupportedFileDocumentTokenizer):
+        _file_tokenizer(tmp_path)
+
+    # Transformers adds each named special again with default flags.
+    del settings["added_tokens_decoder"]
+    (tmp_path / "added_tokens.json").unlink()
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    model = json.loads((tmp_path / "tokenizer.json").read_text())
+    for token in model["added_tokens"]:
+        if token["content"] == hf_tokenizer.eos_token:
+            token["lstrip"] = True
+    (tmp_path / "tokenizer.json").write_text(json.dumps(model), encoding="utf-8")
+    with pytest.raises(UnsupportedFileDocumentTokenizer):
+        _file_tokenizer(tmp_path)
 
 
 def _file_tokenizer(directory):

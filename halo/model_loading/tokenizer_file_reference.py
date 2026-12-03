@@ -6,16 +6,30 @@ import sys
 from tokenizers import Tokenizer
 from tokenizers.models import BPE
 
+_ADDED_TOKEN_FIELDS = ("content", "single_word", "lstrip", "rstrip", "normalized", "special")
+# How Transformers adds every named special token again, replacing the file's flags.
+_SPECIAL_TOKEN = {"single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": True}
+
 
 def main() -> None:
-    eos, specials, probes = json.loads(sys.stdin.buffer.readline())
+    eos, specials, configured, probes = json.loads(sys.stdin.buffer.readline())
     reference = Tokenizer.from_buffer(sys.stdin.buffer.read())
-    added = tuple(reference.get_added_tokens_decoder().values())
-    existing = {str(token) for token in added if token.special}
+    decoder = reference.get_added_tokens_decoder()
+    added = tuple(decoder.values())
+    registered = {
+        index: {field: getattr(token, field) for field in _ADDED_TOKEN_FIELDS} for index, token in decoder.items()
+    }
+    by_content = {token["content"]: token for token in registered.values()}
     model = reference.model
     if (
-        not existing.issuperset(specials)
+        # Transformers adds the configured tokens and named specials again: each must be the file's own already.
+        any(
+            registered.get(int(index)) != {field: token.get(field) for field in _ADDED_TOKEN_FIELDS}
+            for index, token in configured.items()
+        )
+        or any(by_content.get(special) != {"content": special, **_SPECIAL_TOKEN} for special in specials)
         or reference.encode_special_tokens
+        or reference.truncation is not None
         or reference.padding is not None
         or any(token.single_word or (token.normalized and reference.normalizer is not None) for token in added)
         or not isinstance(model, BPE)
@@ -25,8 +39,6 @@ def main() -> None:
     ):
         json.dump(None, sys.stdout)
         return
-    reference.no_padding()
-    reference.no_truncation()
     json.dump(
         {
             "eos_id": reference.token_to_id(eos) if eos is not None else None,

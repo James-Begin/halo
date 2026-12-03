@@ -23,24 +23,30 @@ try:
 except ImportError:
     gigatoken = None
 
-# The plain tokenizer.json loader uses only the added specials already carried inside the file.
-_FILE_TOKENIZER_FIELDS = frozenset(
-    {
-        "backend",
-        "tokenizer_class",
-        "bos_token",
-        "eos_token",
-        "unk_token",
-        "sep_token",
-        "pad_token",
-        "cls_token",
-        "mask_token",
-        "extra_special_tokens",
-        "model_max_length",
-        "processor_class",
-        "chat_template",
-    }
+# Transformers 5 loads both as ``TokenizersBackend``, straight from ``tokenizer.json``.
+_FILE_TOKENIZER_CLASSES = frozenset({"TokenizersBackend", "PreTrainedTokenizerFast"})
+_NAMED_SPECIAL_FIELDS = frozenset(
+    {"bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token"}
 )
+# Configuration that leaves what that class encodes without special tokens as the file has it: the post-processor
+# (add_bos_token, add_eos_token), decoding and metadata. The reference checks the file already registers the
+# added_tokens_decoder that Transformers adds again.
+_FILE_TOKENIZER_FIELDS = _NAMED_SPECIAL_FIELDS | {
+    "backend",
+    "tokenizer_class",
+    "extra_special_tokens",
+    "added_tokens_decoder",
+    "add_bos_token",
+    "add_eos_token",
+    "clean_up_tokenization_spaces",
+    "model_input_names",
+    "model_max_length",
+    "processor_class",
+    "chat_template",
+    "response_template",
+}
+# Configuration that changes the encoding unless false.
+_FALSE_FILE_TOKENIZER_FIELDS = frozenset({"add_prefix_space", "fix_mistral_regex", "split_special_tokens"})
 
 
 @dataclass(frozen=True)
@@ -68,11 +74,12 @@ class GigatokenDocumentTokenizer:
 
 def _file_specials(settings: dict) -> list[str] | None:
     """Resolve plain named specials; AddedToken overrides require the full Transformers loader."""
-    named = [value for key, value in settings.items() if key.endswith("_token") and value is not None]
+    named = [settings.get(key) for key in sorted(_NAMED_SPECIAL_FIELDS)]
     extra = settings.get("extra_special_tokens") or []
-    if not isinstance(extra, list) or not all(isinstance(value, str) for value in (*named, *extra)):
+    extra = list(extra.values()) if isinstance(extra, dict) else extra  # a dict names model-specific specials
+    if not isinstance(extra, list) or not all(isinstance(value, (str, type(None))) for value in (*named, *extra)):
         return None
-    return list(dict.fromkeys((*named, *extra)))
+    return list(dict.fromkeys(value for value in (*named, *extra) if value))
 
 
 class UnsupportedFileDocumentTokenizer(ValueError):
@@ -81,13 +88,13 @@ class UnsupportedFileDocumentTokenizer(ValueError):
 
 @contextmanager
 def _load_document_encoders(
-    payload: bytes, eos: str | None, specials: list[str], probes: list[str]
+    payload: bytes, eos: str | None, specials: list[str], added: dict, probes: list[str]
 ) -> Iterator[tuple[Any, Callable[[], dict | None]]]:
     """Build both parsers concurrently from identical bytes; their constructors hold the GIL."""
     script = Path(__file__).with_name("tokenizer_file_reference.py")
     # A seekable input lets the child read the whole snapshot while the native call holds the GIL.
     with tempfile.TemporaryFile() as snapshot, tempfile.TemporaryFile() as output:
-        snapshot.write(json.dumps((eos, specials, probes)).encode() + b"\n")
+        snapshot.write(json.dumps((eos, specials, added, probes)).encode() + b"\n")
         snapshot.write(payload)
         snapshot.seek(0)
         command = [sys.executable, str(script)]
@@ -115,17 +122,21 @@ def open_file_document_tokenizer(directory: str) -> Iterator[GigatokenDocumentTo
         gigatoken is None
         or not model_file.is_file()
         or not config_file.is_file()
-        or any((path / name).exists() for name in ("added_tokens.json", "special_tokens_map.json"))
         # Transformers only considers Tekken when its optional backend is available.
         or (is_mistral_common_available() and (path / "tekken.json").exists())
     ):
         yield None
         return
     settings = json.loads(config_file.read_text(encoding="utf-8"))
+    added = settings.get("added_tokens_decoder")
     if (
-        settings.get("tokenizer_class") != "TokenizersBackend"
+        # Transformers reads these legacy files only without an added_tokens_decoder.
+        (added is None and any((path / name).exists() for name in ("added_tokens.json", "special_tokens_map.json")))
+        or settings.get("tokenizer_class") not in _FILE_TOKENIZER_CLASSES
         or settings.get("backend") not in (None, "tokenizers")
-        or settings.keys() - _FILE_TOKENIZER_FIELDS
+        or settings.keys() - _FILE_TOKENIZER_FIELDS - _FALSE_FILE_TOKENIZER_FIELDS
+        or any(settings.get(key) for key in _FALSE_FILE_TOKENIZER_FIELDS)
+        or not isinstance(added, (dict, type(None)))
     ):
         yield None
         return
@@ -136,7 +147,10 @@ def open_file_document_tokenizer(directory: str) -> Iterator[GigatokenDocumentTo
 
     probes = [*PROBE_TEXTS, " text between ".join(specials[:MAX_SPECIAL_TOKEN_PROBES])]
     eos = settings.get("eos_token")
-    with _load_document_encoders(model_file.read_bytes(), eos, specials, probes) as (native, reference_result):
+    with _load_document_encoders(model_file.read_bytes(), eos, specials, added or {}, probes) as (
+        native,
+        reference_result,
+    ):
         ids = native.encode(eos) if eos is not None else ()
         eos_id = int(ids[0]) if len(ids) == 1 else None
         vocabulary = native.vocab_size
