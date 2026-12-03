@@ -9,20 +9,29 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: mistralai/Mistral-Small-4-119B-2603
 - Category (optimization tracks): data-processing
 - Reference row (optimization tracks): mistral-small-4-data-processing-cpu16
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Best-use tracks: none
 - Team lead: <!-- @github-handle -->
 - Branch of the public fork that holds the final code: <!-- for example work -->
 
 ## What changed and why
 
-Halo reads the text column from local Parquet in bounded batches. Gigatoken encodes documents in parallel and
-passes Arrow token arrays to Halo's packer. The packer consumes documents in source order and writes packed
-Arrow batches as they complete. This avoids materializing the full tokenized corpus before packing.
+A packed raw-text bake of a local Parquet string column now streams it instead of going through a `datasets` map
+(`halo/data/preprocessed/parquet_text.py`). Independent groups of Parquet pages, or runs of row groups, decode in
+parallel (`halo/data/sources/parquet_pages.py`). Gigatoken loads straight from `tokenizer.json` and encodes on its
+native thread pool, while a child process builds the Hugging Face tokenizer to check the IDs before the bake is
+published (`halo/model_loading/tokenizer_backend.py`). A best-fit-decreasing packer in TRL's order writes packed Arrow
+batches in source order (`halo/data/pipeline/document_packing.py`), and that file becomes the artifact without a
+second write. `HALO_RAW_TEXT_GIGATOKEN=1` selects Gigatoken for raw-text bakes. Packed rows and token IDs are the
+same as the base's.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Rows per second over the whole pinned FineWeb-Edu sample, Mistral Small 4's tokenizer, 4,096-token BFD packing,
+16 pinned CPUs on an AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only, 3 interleaved cold repeats per side after a
+discarded warm-up, no seed (deterministic):
+
+- whole sample: 3407.6 rows/s on the base, 131926.1 rows/s with the change, gain 38.7150. Every check passed
+  (inputs, batch_digests, cold_launches, whole_launch).
 
 ## How to reproduce
 
@@ -30,7 +39,8 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 HALO_RAW_TEXT_GIGATOKEN=1 python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+No GPU: the row runs on 16 CPUs. Measured on an AMD EPYC 9R14 (AWS c7a.8xlarge); about 1 minute from an empty
+cache, download included.
 
 ## What it builds on
 
