@@ -17,13 +17,14 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.model_loading import tokenizer_backend as tb
+from halo.model_loading import tokenizer_file as tf
 from halo.model_loading.tokenizer_backend import (
     TOKENIZER_BACKENDS,
     GigatokenTokenizerProxy,
     install_processor_backend,
-    open_file_document_tokenizer,
     resolve_tokenizer_backend,
 )
+from halo.model_loading.tokenizer_file import open_file_document_tokenizer
 from halo.model_loading.tokenizer_setup import configure_run_tokenizer
 from tests.common.models import MISTRAL3_119B_MOE, PINNED_REVISIONS, QWEN2_5_VL_3B, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_processor, load_cached_tokenizer
@@ -74,9 +75,9 @@ def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_p
         shutil.copyfile(cached, tmp_path / name)
     tekken = tmp_path / "tekken.json"
     tekken.touch()
-    monkeypatch.setattr(tb, "is_mistral_common_available", lambda: True)
+    monkeypatch.setattr(tf, "is_mistral_common_available", lambda: True)
     assert _file_tokenizer(tmp_path) is None
-    monkeypatch.setattr(tb, "is_mistral_common_available", lambda: False)
+    monkeypatch.setattr(tf, "is_mistral_common_available", lambda: False)
 
     texts = ["a document with words", " 東京🚀", "[INST] example", " \\n"]
     expected = [

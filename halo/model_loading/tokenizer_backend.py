@@ -3,21 +3,12 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 
 from __future__ import annotations
 
-import json
 import logging
-import subprocess
-import sys
-import tempfile
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from transformers.utils import is_mistral_common_available
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
@@ -33,36 +24,18 @@ logger = logging.getLogger(__name__)
 TokenizerBackend = Literal["hf", "gigatoken"]
 TOKENIZER_BACKENDS: tuple[str, ...] = get_args(TokenizerBackend)
 
-_PROBE_TEXTS = (
+PROBE_TEXTS = (
     "The quick brown fox jumps over the lazy dog. 12345",
     "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥",
     "def f(x):\n\treturn x * 2  # comment\n\n\n   trailing   spaces   ",
 )
 # Cap the special-token join probe (a tokenizer can declare hundreds of specials).
-_MAX_SPECIAL_TOKEN_PROBES = 8
+MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
-# The plain tokenizer.json loader uses only the added specials already carried inside the file.
-_FILE_TOKENIZER_FIELDS = frozenset(
-    {
-        "backend",
-        "tokenizer_class",
-        "bos_token",
-        "eos_token",
-        "unk_token",
-        "sep_token",
-        "pad_token",
-        "cls_token",
-        "mask_token",
-        "extra_special_tokens",
-        "model_max_length",
-        "processor_class",
-        "chat_template",
-    }
-)
 
 
-def _encode_gigatoken_documents(
+def encode_gigatoken_documents(
     native: Any,
     texts: list[str] | pa.Array,
     cap: int | None,
@@ -100,123 +73,6 @@ def _encode_gigatoken_documents(
     ):
         return arrow.view(pa.list_(pa.int32()))
     return arrow.cast(pa.list_(pa.int32()))
-
-
-@dataclass(frozen=True)
-class GigatokenDocumentTokenizer:
-    """A verified tokenizer.json backend for unpadded raw documents."""
-
-    native: Any
-    eos_token_id: int | None
-    size: int
-
-    def __len__(self) -> int:
-        return self.size
-
-    def encode_document_ids(
-        self,
-        texts: list[str] | pa.Array,
-        cap: int | None,
-        eos_id: int | None,
-        *,
-        parallel: bool | None = None,
-        keep_empty: bool = False,
-    ) -> pa.ListArray:
-        return _encode_gigatoken_documents(self.native, texts, cap, eos_id, parallel, keep_empty)
-
-
-def _file_specials(settings: dict) -> list[str] | None:
-    """Resolve plain named specials; AddedToken overrides require the full Transformers loader."""
-    named = [value for key, value in settings.items() if key.endswith("_token") and value is not None]
-    extra = settings.get("extra_special_tokens") or []
-    if not isinstance(extra, list) or not all(isinstance(value, str) for value in (*named, *extra)):
-        return None
-    return list(dict.fromkeys((*named, *extra)))
-
-
-class UnsupportedFileDocumentTokenizer(ValueError):
-    """The direct loader cannot reproduce the Transformers tokenizer configuration."""
-
-
-@contextmanager
-def _load_document_encoders(
-    payload: bytes, eos: str | None, specials: list[str], probes: list[str]
-) -> Iterator[tuple[Any, Callable[[], dict | None]]]:
-    """Build both parsers concurrently from identical bytes; their constructors hold the GIL."""
-    script = Path(__file__).with_name("tokenizer_file_reference.py")
-    # A seekable input lets the child read the whole snapshot while the native call holds the GIL.
-    with tempfile.TemporaryFile() as snapshot, tempfile.TemporaryFile() as output:
-        snapshot.write(json.dumps((eos, specials, probes)).encode() + b"\n")
-        snapshot.write(payload)
-        snapshot.seek(0)
-        command = [sys.executable, str(script)]
-        with subprocess.Popen(command, stdin=snapshot, stdout=output) as reference:
-            native = gigatoken.Tokenizer.from_json(payload)
-
-            def reference_result() -> dict | None:
-                status = reference.wait()
-                if status:
-                    raise subprocess.CalledProcessError(status, command)
-                output.seek(0)
-                return json.load(output)
-
-            yield native, reference_result
-
-
-@contextmanager
-def open_file_document_tokenizer(directory: str) -> Iterator[GigatokenDocumentTokenizer | None]:
-    """Build Gigatoken straight from ``tokenizer.json`` for a plain tokenizer, ``None`` otherwise. Its IDs are checked
-    against Hugging Face Tokenizers on exit, so the caller must keep every result staged until then."""
-    path = Path(directory)
-    model_file = path / "tokenizer.json"
-    config_file = path / "tokenizer_config.json"
-    if (
-        gigatoken is None
-        or not model_file.is_file()
-        or not config_file.is_file()
-        or any((path / name).exists() for name in ("added_tokens.json", "special_tokens_map.json"))
-        # Transformers only considers Tekken when its optional backend is available.
-        or (is_mistral_common_available() and (path / "tekken.json").exists())
-    ):
-        yield None
-        return
-    settings = json.loads(config_file.read_text(encoding="utf-8"))
-    if (
-        settings.get("tokenizer_class") != "TokenizersBackend"
-        or settings.get("backend") not in (None, "tokenizers")
-        or settings.keys() - _FILE_TOKENIZER_FIELDS
-    ):
-        yield None
-        return
-    specials = _file_specials(settings)
-    if specials is None:
-        yield None
-        return
-
-    probes = [*_PROBE_TEXTS, " text between ".join(specials[:_MAX_SPECIAL_TOKEN_PROBES])]
-    eos = settings.get("eos_token")
-    with _load_document_encoders(model_file.read_bytes(), eos, specials, probes) as (native, reference_result):
-        ids = native.encode(eos) if eos is not None else ()
-        eos_id = int(ids[0]) if len(ids) == 1 else None
-        vocabulary = native.vocab_size
-
-        def verify() -> None:
-            reference = reference_result()
-            if reference is None or reference["eos_id"] != eos_id or reference["vocabulary"] != vocabulary:
-                raise UnsupportedFileDocumentTokenizer(directory)
-            # These few probes need neither the native batch scheduler nor its separate serial worker cache.
-            if [native.encode(text).tolist() for text in probes] != reference["probes"]:
-                raise ValueError(
-                    f"gigatoken backend diverges from the HF tokenizer ({directory}) on a raw-text probe."
-                )
-
-        try:
-            yield GigatokenDocumentTokenizer(native, eos_id, vocabulary)
-        except Exception:
-            verify()  # If the direct loader was ineligible, retry even if the unverified bake failed first.
-            raise
-        else:
-            verify()
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -259,7 +115,7 @@ class GigatokenTokenizerProxy:
         """Unpadded document IDs in Arrow; keep empty documents when the caller will add EOS."""
         if self._native is None:
             self._load_encoder()
-        return _encode_gigatoken_documents(self._native, texts, cap, eos_id, parallel, keep_empty)
+        return encode_gigatoken_documents(self._native, texts, cap, eos_id, parallel, keep_empty)
 
     @property  # type: ignore[misc]
     def __class__(self) -> type:
@@ -288,10 +144,10 @@ class GigatokenTokenizerProxy:
 
 
 def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
-    probes = list(_PROBE_TEXTS)
+    probes = list(PROBE_TEXTS)
     special_tokens = [tok for tok in tokenizer.all_special_tokens if isinstance(tok, str)]
     if special_tokens:
-        probes.append(" text between ".join(special_tokens[:_MAX_SPECIAL_TOKEN_PROBES]))
+        probes.append(" text between ".join(special_tokens[:MAX_SPECIAL_TOKEN_PROBES]))
     if getattr(tokenizer, "chat_template", None):
         try:
             probes.append(

@@ -1,8 +1,13 @@
-"""Bounded, ordered raw-text tokenization and packing directly from a local Parquet column."""
+"""Bounded, ordered raw-text tokenization and packing directly from a local Parquet column, and the packed
+stream's reuse as the saved artifact."""
 
+import errno
 import functools
 import glob
+import json
 import os
+import shutil
+import stat
 import tempfile
 import threading
 from collections import deque
@@ -15,7 +20,9 @@ from itertools import islice
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
-from datasets import Dataset, Features, Value
+from datasets import Dataset, DatasetDict, Features, Value
+from datasets.config import DATASET_STATE_JSON_FILENAME, MAX_SHARD_SIZE
+from datasets.utils.py_utils import convert_file_size_to_int
 
 from halo.data.pipeline.coordinated_map import (
     PACK_BATCH_ROWS,
@@ -29,18 +36,13 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.sources.parquet_pages import read_text_page_metadata, row_group_windows
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
 from halo.hardware import available_cpu_count
-from halo.model_loading.tokenizer_backend import (
-    GigatokenDocumentTokenizer,
-    GigatokenTokenizerProxy,
-    resolve_tokenizer_backend,
-)
+from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_file import GigatokenDocumentTokenizer
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
 
 # Encode several packing units per native call, but keep the original packing boundaries after rejection.
 _READ_BATCH_ROWS = 4 * PACK_BATCH_ROWS
 _READ_AHEAD_BATCHES = 4
-# CPUs the bake's default worker count leaves to the tool's own process and the host.
-BAKE_RESERVED_CPUS = 2
 
 
 @dataclass(frozen=True)
@@ -173,9 +175,9 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
     eos_id = tokenizer.eos_token_id if config.append_eos else None
     available = available_cpu_count()
     workers = min(available, max(1, resolve_map_num_proc(config.num_proc)))
-    # Threads serialize on one native tokenizer, so a budget of all but the reserved CPUs goes to Rayon's pool, which
-    # spans the host; never nest it inside several Python workers.
-    native_parallel = workers > 1 and workers + BAKE_RESERVED_CPUS >= available
+    # Threads serialize on one native tokenizer, so a budget of most of the host goes to Rayon's pool, which spans it;
+    # never nest it inside several Python workers.
+    native_parallel = workers > 1 and 2 * workers > available
     encode_workers = 1 if native_parallel else min(workers, _READ_AHEAD_BATCHES)
     parallel = None if native_parallel else False
     if config.packing_strategy == "bfd":
@@ -220,3 +222,63 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
         raise ValueError(f"Cannot pack the {split} split: it has no rows.")
     report_rejected_rows(count, kept, f"tokenization of '{split}'")
     return Dataset.from_file(file.name)
+
+
+def _promote_arrow_shard(source: str, target: str) -> None:
+    """Keep the publisher's ownership and access attributes when reusing a scratch shard."""
+    source_info, target_info = os.stat(source), os.stat(target)
+    same_owner = (source_info.st_uid, source_info.st_gid) == (target_info.st_uid, target_info.st_gid)
+    try:
+        same_attributes = (
+            same_owner
+            and hasattr(os, "listxattr")
+            and {name: os.getxattr(source, name) for name in os.listxattr(source)}
+            == {name: os.getxattr(target, name) for name in os.listxattr(target)}
+        )
+    except OSError:
+        same_attributes = False
+    if same_attributes:
+        os.chmod(source, stat.S_IMODE(target_info.st_mode))
+        # This placeholder lives in the unpublished staging tree. Installing into an empty slot avoids the
+        # synchronous data writeback some filesystems trigger when rename replaces an existing file.
+        os.unlink(target)
+        os.replace(source, target)
+    else:
+        shutil.copyfile(source, target)
+
+
+def save_streamed_artifact(splits: dict[str, Dataset], output_dir: str, streamed_splits: tuple[str, ...]) -> None:
+    """Save ``splits`` unsharded, reusing each streamed split's complete Arrow file as its shard when it fits one
+    shard on the output filesystem."""
+    max_shard_bytes = convert_file_size_to_int(MAX_SHARD_SIZE)
+    with tempfile.TemporaryDirectory(dir=output_dir) as temp_dir:
+        linked_shards = {}
+        for split in streamed_splits:
+            cache_files = splits[split].cache_files
+            if len(cache_files) != 1:
+                continue
+            source = cache_files[0]["filename"]
+            if os.path.getsize(source) >= max_shard_bytes:
+                continue
+            link = os.path.join(temp_dir, split)
+            try:
+                os.link(source, link)
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
+                    raise
+                continue
+            linked_shards[split] = link
+
+        # Datasets owns the sidecar format. Keep the full data's fingerprint in the empty view.
+        views = DatasetDict(
+            {
+                split: data.select([], new_fingerprint=data._fingerprint) if split in linked_shards else data
+                for split, data in splits.items()
+            }
+        )
+        views.save_to_disk(output_dir, num_shards=dict.fromkeys(linked_shards, 1))
+        for split, link in linked_shards.items():
+            split_dir = os.path.join(output_dir, split)
+            with open(os.path.join(split_dir, DATASET_STATE_JSON_FILENAME), encoding="utf-8") as handle:
+                [shard] = json.load(handle)["_data_files"]
+            _promote_arrow_shard(link, os.path.join(split_dir, shard["filename"]))

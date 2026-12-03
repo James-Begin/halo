@@ -1,23 +1,16 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
-import errno
-import json
 import logging
 import os
-import shutil
-import stat
-import tempfile
 from dataclasses import asdict
 from typing import Any
 
 from datasets import Dataset, DatasetDict
-from datasets.config import DATASET_STATE_JSON_FILENAME, MAX_SHARD_SIZE
-from datasets.utils.py_utils import convert_file_size_to_int
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
-from halo.data.preprocessed.parquet_text import ParquetTextSource, pack_parquet_text
+from halo.data.preprocessed.parquet_text import ParquetTextSource, pack_parquet_text, save_streamed_artifact
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
@@ -175,69 +168,6 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
     return has_pixels
 
 
-def _promote_arrow_shard(source: str, target: str) -> None:
-    """Keep the publisher's ownership and access attributes when reusing a scratch shard."""
-    source_info, target_info = os.stat(source), os.stat(target)
-    same_owner = (source_info.st_uid, source_info.st_gid) == (target_info.st_uid, target_info.st_gid)
-    try:
-        same_attributes = (
-            same_owner
-            and hasattr(os, "listxattr")
-            and {name: os.getxattr(source, name) for name in os.listxattr(source)}
-            == {name: os.getxattr(target, name) for name in os.listxattr(target)}
-        )
-    except OSError:
-        same_attributes = False
-    if same_attributes:
-        os.chmod(source, stat.S_IMODE(target_info.st_mode))
-        # This placeholder lives in the unpublished staging tree. Installing into an empty slot avoids the
-        # synchronous data writeback some filesystems trigger when rename replaces an existing file.
-        os.unlink(target)
-        os.replace(source, target)
-    else:
-        shutil.copyfile(source, target)
-
-
-def _save_unsharded_artifact(splits: dict[str, Dataset], output_dir: str, streamed_splits: tuple[str, ...]) -> None:
-    """Reuse complete Arrow streams that fit one shard on the output filesystem."""
-    if not streamed_splits:
-        DatasetDict(splits).save_to_disk(output_dir)
-        return
-
-    max_shard_bytes = convert_file_size_to_int(MAX_SHARD_SIZE)
-    with tempfile.TemporaryDirectory(dir=output_dir) as temp_dir:
-        linked_shards = {}
-        for split in streamed_splits:
-            cache_files = splits[split].cache_files
-            if len(cache_files) != 1:
-                continue
-            source = cache_files[0]["filename"]
-            if os.path.getsize(source) >= max_shard_bytes:
-                continue
-            link = os.path.join(temp_dir, split)
-            try:
-                os.link(source, link)
-            except OSError as exc:
-                if exc.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM):
-                    raise
-                continue
-            linked_shards[split] = link
-
-        # Datasets owns the sidecar format. Keep the full data's fingerprint in the empty view.
-        views = DatasetDict(
-            {
-                split: data.select([], new_fingerprint=data._fingerprint) if split in linked_shards else data
-                for split, data in splits.items()
-            }
-        )
-        views.save_to_disk(output_dir, num_shards=dict.fromkeys(linked_shards, 1))
-        for split, link in linked_shards.items():
-            split_dir = os.path.join(output_dir, split)
-            with open(os.path.join(split_dir, DATASET_STATE_JSON_FILENAME), encoding="utf-8") as handle:
-                [shard] = json.load(handle)["_data_files"]
-            _promote_arrow_shard(link, os.path.join(split_dir, shard["filename"]))
-
-
 def _write_artifact(
     splits: dict[str, Dataset],
     metadata: PreprocessedDatasetMetadata,
@@ -258,7 +188,10 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        _save_unsharded_artifact(splits, output_dir, streamed_splits)
+        if streamed_splits:
+            save_streamed_artifact(splits, output_dir, streamed_splits)
+        else:
+            DatasetDict(splits).save_to_disk(output_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")

@@ -16,7 +16,7 @@ from halo.data.preprocessed.parquet_text import find_parquet_text_source
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
 from halo.data.sources import parquet_pages
 from halo.data.sources.parquet_pages import row_group_windows
-from halo.model_loading.tokenizer_backend import GigatokenDocumentTokenizer
+from halo.model_loading.tokenizer_file import GigatokenDocumentTokenizer
 from tests.common.models import MISTRAL3_119B_MOE, PINNED_REVISIONS, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_config, load_cached_tokenizer
 

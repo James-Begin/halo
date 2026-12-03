@@ -23,12 +23,7 @@ from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.parquet_text import (
-    BAKE_RESERVED_CPUS,
-    ParquetTextSource,
-    find_parquet_text_source,
-    prefetch_parquet_text,
-)
+from halo.data.preprocessed.parquet_text import ParquetTextSource, find_parquet_text_source, prefetch_parquet_text
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
@@ -36,7 +31,7 @@ from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_datas
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
-from halo.model_loading.tokenizer_backend import (
+from halo.model_loading.tokenizer_file import (
     GigatokenDocumentTokenizer,
     UnsupportedFileDocumentTokenizer,
     open_file_document_tokenizer,
@@ -44,6 +39,9 @@ from halo.model_loading.tokenizer_backend import (
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
+
+# CPUs the bake's default worker count leaves to the tool's own process and the host.
+_BAKE_RESERVED_CPUS = 2
 
 
 @dataclass
@@ -70,10 +68,10 @@ class PrepareDatasetArguments:
 
 
 def bake_num_proc() -> int:
-    """``HALO_DATASET_NUM_PROC``, else every CPU but :data:`BAKE_RESERVED_CPUS`: the tool runs alone on its host, so
+    """``HALO_DATASET_NUM_PROC``, else every CPU but :data:`_BAKE_RESERVED_CPUS`: the tool runs alone on its host, so
     the training default's share and cap would idle most of a large one."""
     override = dataset_num_proc_override()
-    return override if override is not None else max(1, available_cpu_count() - BAKE_RESERVED_CPUS)
+    return override if override is not None else max(1, available_cpu_count() - _BAKE_RESERVED_CPUS)
 
 
 def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
