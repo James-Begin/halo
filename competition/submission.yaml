@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "opt-mistral"
+track: "opt-inkling"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -60,7 +60,7 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 run:
   command: >-
     HALO_RAW_TEXT_GIGATOKEN=1 python scripts/benchmarks/reference/compare.py measure
-    mistral-small-4-data-processing-cpu16
+    inkling2-small-data-processing-cpu16
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -78,21 +78,21 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 3407.6
-  value: 131926.1
-  conditions: 'reference row mistral-small-4-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
-    map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 38.7150 (+3771.50%): the geometric mean of the speedups
+  baseline: 3345.6
+  value: 108695.7
+  conditions: 'reference row inkling2-small-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 32.4891 (+3148.91%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 43.4/15.4, 15.3. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 28.6/28.0. The head''s warm-up launch in the clock over its measured median: whole sample 0.98. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.63/0.41 by process tree, 0.63/0.41
+    head''s warm-up launch: whole sample 44.2/15.7, 15.7. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 29.0/28.5. The head''s warm-up launch in the clock over its measured median: whole sample 1.03. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.67/0.42 by process tree, 0.67/0.42
     by cgroup.'
   points:
   - label: whole sample
-    baseline: 3407.6
-    value: 131926.1
+    baseline: 3345.6
+    value: 108695.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -170,9 +170,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json"]       # paths with logs, traces or profiles
 agents: [{name: "omp", model: "litellm/bedrock-mantle-gpt-6-2-astra-1m"}, {name: "Codex", model: "GPT-6"}, {name: "Claude Code", model: "claude-opus-5-5"}]
-notes: "The row is CPU only and records no GPU, so run.hardware names the machine (README, Measuring an optimization). run.minutes: 47 s for run.command from an empty root and HF cache, download included. Outputs matched the base batch digest on eight other Parquet layouts of the sample (row groups, encodings, codecs, string types, a 10k-row subset)."           # free form: anything else the judges should know
+notes: "The row is CPU only and records no GPU, so run.hardware names the machine (README, Measuring an optimization). The direct Gigatoken build matched AutoTokenizer's IDs for this model on 20,000 documents of the sample and on every added token in context. With Mistral Small 4's tokenizer, outputs matched the base batch digest on eight other Parquet layouts of the sample (row groups, encodings, codecs, string types, a 10k-row subset)."           # free form: anything else the judges should know
 limitations: "Streaming applies to packed raw text from a single local Parquet file with no test split."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "mistralai/Mistral-Small-4-119B-2603", reference_row: "mistral-small-4-data-processing-cpu16"}
+extra: {model: "thinkingmachines/Inkling-2-Small", reference_row: "inkling2-small-data-processing-cpu16"}
