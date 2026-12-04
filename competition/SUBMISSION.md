@@ -10,8 +10,8 @@ update this file in the same commit as the manifest, and state no number here th
 - Category (optimization tracks): data-processing
 - Reference row (optimization tracks): mistral-small-4-data-processing-cpu16
 - Best-use tracks: none
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Team lead: @James-Begin
+- Branch of the public fork that holds the final code: work
 
 ## What changed and why
 
