@@ -15,8 +15,9 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
-from itertools import islice
+from itertools import islice, pairwise
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -154,9 +155,14 @@ def _encode_batch(
 
 
 def _slices(batches: Iterable[pa.RecordBatch], parts: int) -> Iterator[pa.RecordBatch]:
+    # Slices hold equal text bytes, not equal rows, so a slice of long documents does not finish last.
     for batch in batches:
-        step = max(1, -(-batch.num_rows // parts))
-        yield from (batch.slice(start, step) for start in range(0, batch.num_rows, step))
+        if not batch.num_rows:
+            continue
+        ends = np.cumsum(pc.binary_length(batch.column(0)).fill_null(0).to_numpy())
+        cuts = np.searchsorted(ends, ends[-1] * np.arange(1, parts) // parts, side="right").tolist()
+        bounds = [0, *cuts, batch.num_rows]
+        yield from (batch.slice(start, end - start) for start, end in pairwise(bounds) if end > start)
 
 
 def _pack_units(encoded: Iterable[pa.ListArray]) -> Iterator[pa.Table]:

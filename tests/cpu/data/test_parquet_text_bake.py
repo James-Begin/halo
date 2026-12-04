@@ -239,14 +239,13 @@ def test_encoding_uses_rayon_for_the_bake_budget(tmp_path, monkeypatch, availabl
     assert calls == [parallel]
 
 
-
 def test_sentencepiece_windows_split_into_serial_calls(tmp_path, monkeypatch):
     """Gigatoken's SentencePiece backend runs concurrent serial calls without a lock: each window becomes a few serial
-    calls, over contiguous slices that cover it."""
+    calls, over contiguous slices of equal text bytes that cover it."""
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(parquet_text, "available_cpu_count", lambda: 4)
     path = tmp_path / "corpus.parquet"
-    texts = [str(index) for index in range(10)]
+    texts = ["0" * 12, *(str(index) for index in range(1, 9)), "9" * 4]
     pq.write_table(pa.table({"text": texts}), path)
     calls = []
 
@@ -264,11 +263,10 @@ def test_sentencepiece_windows_split_into_serial_calls(tmp_path, monkeypatch):
     )
     parquet_text.pack_parquet_text(parquet_text.ParquetTextSource(str(path), ["text"]), tokenizer, config, "train")
     assert {parallel for parallel, _ in calls} == {False}
-    assert sorted((slice for _, slice in calls), key=lambda slice: int(slice[0])) == [
-        ["0", "1", "2"],
-        ["3", "4", "5"],
-        ["6", "7", "8"],
-        ["9"],
+    assert sorted((slice for _, slice in calls), key=lambda slice: texts.index(slice[0])) == [
+        texts[:1],
+        texts[1:7],
+        texts[7:],
     ]
 
 
