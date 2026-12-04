@@ -13,6 +13,7 @@ from datasets import Dataset
 from huggingface_hub import try_to_load_from_cache
 from PIL import Image
 from transformers import AutoTokenizer
+from transformers.tokenization_utils_tokenizers import TokenizersBackend
 
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -168,6 +169,16 @@ def test_file_document_tokenizer_checks_a_rebuilt_pipeline(tmp_path):
     (tmp_path / "tokenizer_config.json").write_text(json.dumps(settings), encoding="utf-8")
     assert AutoTokenizer.from_pretrained(str(tmp_path)).eos_token == "<|endoftext|>"
     assert _file_tokenizer(tmp_path) is None
+
+
+
+def test_rebuilt_pipeline_leaves_a_constructor_it_cannot_call_to_transformers(monkeypatch):
+    class NeedsVocabulary(TokenizersBackend):
+        def __init__(self, vocab, merges, **kwargs):
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(tf, "tokenizer_class_from_name", lambda name: NeedsVocabulary)
+    assert tf._rebuilt_pipeline({"tokenizer_class": "NeedsVocabulary"}) is None
 
 
 def _file_tokenizer(directory):

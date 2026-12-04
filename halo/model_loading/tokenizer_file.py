@@ -108,7 +108,10 @@ def _rebuilt_pipeline(settings: dict) -> str | None:
     overrides = {key for key, value in vars(cls or object).items() if isinstance(value, methods)}
     if cls is None or cls.__bases__ != (TokenizersBackend,) or overrides != {"__init__"}:
         return None
-    tokenizer = cls(**{key: value for key, value in settings.items() if key != "added_tokens_decoder"})
+    try:
+        tokenizer = cls(**{key: value for key, value in settings.items() if key != "added_tokens_decoder"})
+    except (TypeError, ValueError):  # a constructor that needs more than the config: the Transformers loader builds it
+        return None
     # A constructor default the config leaves out (Qwen2Tokenizer's eos_token) is a special the file never names.
     if any(getattr(tokenizer, key) != settings.get(key) for key in _NAMED_SPECIAL_FIELDS):
         return None
