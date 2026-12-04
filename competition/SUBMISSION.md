@@ -30,7 +30,7 @@ Rows per second over the whole pinned FineWeb-Edu sample, Nemotron 3.5 Lightning
 16 pinned CPUs on an AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only, 3 interleaved cold repeats per side after a
 discarded warm-up, no seed (deterministic):
 
-- whole sample: 3524.0 rows/s on the base, 141043.7 rows/s with the change, gain 40.0240. Every check passed
+- whole sample: 3474.2 rows/s on the base, 144092.2 rows/s with the change, gain 41.4755. Every check passed
   (inputs, batch_digests, cold_launches, whole_launch).
 
 ## How to reproduce

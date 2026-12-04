@@ -78,21 +78,21 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 3524.0
-  value: 141043.7
+  baseline: 3474.2
+  value: 144092.2
   conditions: 'reference row nemotron-3.5-lightning-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
     16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 40.0240 (+3902.40%): the geometric mean of the speedups
+    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 41.4755 (+4047.55%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 42.2/15.1, 15.1. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 27.7/27.1. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.66/0.44 by process tree, 0.66/0.44
+    head''s warm-up launch: whole sample 42.7/15.2, 15.2. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 28.1/27.5. The head''s warm-up launch in the clock over its measured median: whole sample 1.03. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.64/0.45 by process tree, 0.64/0.45
     by cgroup.'
   points:
   - label: whole sample
-    baseline: 3524.0
-    value: 141043.7
+    baseline: 3474.2
+    value: 144092.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
