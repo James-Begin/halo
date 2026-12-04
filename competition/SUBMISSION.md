@@ -30,7 +30,7 @@ Rows per second over the whole pinned FineWeb-Edu sample, Inkling 2 Small's toke
 16 pinned CPUs on an AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only, 3 interleaved cold repeats per side after a
 discarded warm-up, no seed (deterministic):
 
-- whole sample: 3345.6 rows/s on the base, 108695.7 rows/s with the change, gain 32.4891. Every check passed
+- whole sample: 3359.2 rows/s on the base, 110375.3 rows/s with the change, gain 32.8576. Every check passed
   (inputs, batch_digests, cold_launches, whole_launch).
 
 ## How to reproduce
