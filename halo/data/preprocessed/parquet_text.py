@@ -94,7 +94,9 @@ def prefetch_parquet_text(source: ParquetTextSource, config: PreprocessingConfig
         if windows is None or len(windows) < 2:
             yield ParquetTextSource(source.path, source.column_names, reader, _parquet_batches(reader, config))
             return
-        decode_workers = min(workers, 8)
+        # Decoders use the CPUs that the single-threaded tokenizer build leaves idle; at most 16 windows are read
+        # ahead.
+        decode_workers = min(workers, 16)
         local = threading.local()
         with ExitStack() as readers, ThreadPoolExecutor(max_workers=decode_workers) as decoders:
 
