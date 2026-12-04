@@ -24,8 +24,8 @@ constructor, as Gemma's and Qwen2's do, loads the same way once the pipeline it 
 match the file's (`halo/model_loading/tokenizer_file_reference.py`). A best-fit-decreasing packer in TRL's order
 writes packed Arrow batches in source order (`halo/data/pipeline/document_packing.py`), and that file becomes the
 artifact without a second write. Gemma's tokenizer runs on Gigatoken's SentencePiece backend, which encodes
-concurrent serial calls without a lock, so each decode window splits into four serial calls on a thread per worker
-instead of one native parallel call. `HALO_RAW_TEXT_GIGATOKEN=1` selects Gigatoken for raw-text bakes. Packed rows and
+concurrent serial calls without a lock, so each decode window splits into four serial calls of equal text bytes on a
+thread per worker instead of one native parallel call. `HALO_RAW_TEXT_GIGATOKEN=1` selects Gigatoken for raw-text bakes. Packed rows and
 token IDs are the same as the base's.
 
 ## Result
@@ -34,7 +34,7 @@ Rows per second over the whole pinned FineWeb-Edu sample, Gemma 4 26B A4B's toke
 16 pinned CPUs on an AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only, 3 interleaved cold repeats per side after a
 discarded warm-up, no seed (deterministic):
 
-- whole sample: 2955.5 rows/s on the base, 69444.4 rows/s with the change, gain 23.4965. Every check passed
+- whole sample: 2970.6 rows/s on the base, 69979.0 rows/s with the change, gain 23.5570. Every check passed
   (inputs, batch_digests, cold_launches, whole_launch).
 
 ## How to reproduce
