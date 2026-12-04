@@ -4,6 +4,7 @@ import errno
 import os
 import stat
 import threading
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -236,6 +237,39 @@ def test_encoding_uses_rayon_for_the_bake_budget(tmp_path, monkeypatch, availabl
     )
     parquet_text.pack_parquet_text(parquet_text.ParquetTextSource(str(path), ["text"]), tokenizer, config, "train")
     assert calls == [parallel]
+
+
+
+def test_sentencepiece_windows_split_into_serial_calls(tmp_path, monkeypatch):
+    """Gigatoken's SentencePiece backend runs concurrent serial calls without a lock: each window becomes a few serial
+    calls, over contiguous slices that cover it."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(parquet_text, "available_cpu_count", lambda: 4)
+    path = tmp_path / "corpus.parquet"
+    texts = [str(index) for index in range(10)]
+    pq.write_table(pa.table({"text": texts}), path)
+    calls = []
+
+    def encode(_tokenizer, _eos, batch, *, parallel, **_kwargs):
+        calls.append((parallel, batch.column(0).to_pylist()))
+        return pa.array([[1, 2]] * len(batch), type=pa.list_(pa.int32()))
+
+    class SentencePieceTokenizer:
+        pass
+
+    monkeypatch.setattr(parquet_text, "_encode_batch", encode)
+    tokenizer = GigatokenDocumentTokenizer(SimpleNamespace(backend=SentencePieceTokenizer()), 0, 3)
+    config = PreprocessingConfig(
+        model_name_or_path="unused", mode="text", pack_sequences=True, packing_strategy="wrapped", num_proc=4
+    )
+    parquet_text.pack_parquet_text(parquet_text.ParquetTextSource(str(path), ["text"]), tokenizer, config, "train")
+    assert {parallel for parallel, _ in calls} == {False}
+    assert sorted((slice for _, slice in calls), key=lambda slice: int(slice[0])) == [
+        ["0", "1", "2"],
+        ["3", "4", "5"],
+        ["6", "7", "8"],
+        ["9"],
+    ]
 
 
 if __name__ == "__main__":

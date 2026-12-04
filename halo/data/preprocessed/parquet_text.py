@@ -43,6 +43,9 @@ from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effor
 # Encode several packing units per native call, but keep the original packing boundaries after rejection.
 _READ_BATCH_ROWS = 4 * PACK_BATCH_ROWS
 _READ_AHEAD_BATCHES = 4
+# Serial calls per decode window on a SentencePiece backend. On the 16-CPU reference row 4 beat 1, 2, 3, 8 and 16:
+# fewer leave CPUs idle, and more run slower.
+_SERIAL_SLICES = 4
 
 
 @dataclass(frozen=True)
@@ -150,6 +153,12 @@ def _encode_batch(
     return tokenizer.encode_document_ids(texts, cap, eos_id, parallel=parallel, keep_empty=keep_empty)
 
 
+def _slices(batches: Iterable[pa.RecordBatch], parts: int) -> Iterator[pa.RecordBatch]:
+    for batch in batches:
+        step = max(1, -(-batch.num_rows // parts))
+        yield from (batch.slice(start, step) for start in range(0, batch.num_rows, step))
+
+
 def _pack_units(encoded: Iterable[pa.ListArray]) -> Iterator[pa.Table]:
     # A rejection shifts all following pack boundaries, even across a Parquet row group.
     pending = []
@@ -180,8 +189,13 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
     # Threads serialize on one native tokenizer, so a budget of most of the host goes to Rayon's pool, which spans it;
     # never nest it inside several Python workers.
     native_parallel = workers > 1 and 2 * workers > available
-    encode_workers = 1 if native_parallel else min(workers, _READ_AHEAD_BATCHES)
-    parallel = None if native_parallel else False
+    # Concurrent serial calls on Gigatoken's SentencePiece backend run without a lock and finish sooner than its own
+    # parallel batch, so each window is split into a few serial calls that run on a thread per worker instead.
+    split = native_parallel and type(getattr(getattr(encoder, "native", None), "backend", None)).__name__ == (
+        "SentencePieceTokenizer"
+    )
+    encode_workers = workers if split else 1 if native_parallel else min(workers, _READ_AHEAD_BATCHES)
+    parallel = None if native_parallel and not split else False
     if config.packing_strategy == "bfd":
         encode = functools.partial(
             _encode_batch,
@@ -202,6 +216,8 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
         batches = source.batches
         if batches is None:
             batches = _parquet_batches(parquet, config)
+        if split:
+            batches = _slices(batches, _SERIAL_SLICES)
         kept = 0
 
         # A buffered Python file coalesces the IPC writer's small writes.
