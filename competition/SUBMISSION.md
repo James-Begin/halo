@@ -30,7 +30,7 @@ Rows per second over the whole pinned FineWeb-Edu sample, gpt-oss-20b's tokenize
 16 pinned CPUs on an AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only, 3 interleaved cold repeats per side after a
 discarded warm-up, no seed (deterministic):
 
-- whole sample: 3310.3 rows/s on the base, 107758.6 rows/s with the change, gain 32.5528. Every check passed
+- whole sample: 3321.7 rows/s on the base, 106269.9 rows/s with the change, gain 31.9926. Every check passed
   (inputs, batch_digests, cold_launches, whole_launch).
 
 ## How to reproduce
