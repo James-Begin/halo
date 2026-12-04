@@ -38,7 +38,8 @@ description: >-
   A packed raw-text bake of a local Parquet column streams it: independent page windows (or runs of row groups) decode
   in parallel, Gigatoken loads straight from tokenizer.json and encodes on its native pool while the reference
   check runs in a child process, and a best-fit-decreasing packer writes packed Arrow batches in source order, reused
-  as the artifact. Rows and token IDs are unchanged.
+  as the artifact. On Gigatoken's SentencePiece backend, which Gemma uses, each window splits into four serial calls
+  on a thread per worker. Rows and token IDs are unchanged.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it

@@ -23,7 +23,9 @@ published (`halo/model_loading/tokenizer_file.py`). A tokenizer class that only 
 constructor, as Gemma's and Qwen2's do, loads the same way once the pipeline it builds and the added tokens it keeps
 match the file's (`halo/model_loading/tokenizer_file_reference.py`). A best-fit-decreasing packer in TRL's order
 writes packed Arrow batches in source order (`halo/data/pipeline/document_packing.py`), and that file becomes the
-artifact without a second write. `HALO_RAW_TEXT_GIGATOKEN=1` selects Gigatoken for raw-text bakes. Packed rows and
+artifact without a second write. Gemma's tokenizer runs on Gigatoken's SentencePiece backend, which encodes
+concurrent serial calls without a lock, so each decode window splits into four serial calls on a thread per worker
+instead of one native parallel call. `HALO_RAW_TEXT_GIGATOKEN=1` selects Gigatoken for raw-text bakes. Packed rows and
 token IDs are the same as the base's.
 
 ## Result
