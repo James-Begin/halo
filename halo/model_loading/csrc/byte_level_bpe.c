@@ -388,16 +388,23 @@ static void load_merges(Tok* t, const char* merges, size_t vocab_count, int thre
     for (int i = 1; i < n; ++i) pthread_create(&tid[i], 0, parse_merges, &c[i]);
     parse_merges(&c[0]);
     for (int i = 1; i < n; ++i) pthread_join(tid[i], 0);
-    int ok = 1;
-    for (int i = 0; i < n; ++i) ok &= !c[i].bad && (i + 1 == n || c[i].next == starts[i + 1]);
+    // A chunk that stops on the array's ']' ends it: starts guessed past it, in the rest of the file, are dropped.
+    int ok = 1, used = n;
+    for (int i = 0; i < n; ++i) {
+        if (c[i].bad) { ok = 0; break; }
+        if (*c[i].next == ']') { used = i + 1; break; }
+        if (i + 1 == n || c[i].next != starts[i + 1]) { ok = 0; break; }
+    }
+    for (int i = used; i < n; ++i) { free(c[i].spans); free(c[i].left); free(c[i].right); free(c[i].result); }
+    n = used;
     if (!ok) {
         for (int i = 1; i < n; ++i) { free(c[i].spans); free(c[i].left); free(c[i].right); free(c[i].result); }
         MergeChunk whole = {.t = t, .merges = merges, .begin = first, .spans = c[0].spans, .left = c[0].left,
                             .right = c[0].right, .result = c[0].result, .cap = c[0].cap};
         c[0] = whole; n = 1;
         parse_merges(&c[0]);
-        t->n_unresolved += c[0].bad;
     }
+    t->n_unresolved += *c[n - 1].next != ']';  // a malformed entry, or an element that is no merge, ends the parse early
     size_t total = 0;
     for (int i = 0; i < n; ++i) total += c[i].n;
     size_t merge_cap = 16; while (merge_cap < vocab_count * 4) merge_cap <<= 1;
