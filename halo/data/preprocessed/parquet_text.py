@@ -89,14 +89,14 @@ def prefetch_parquet_text(source: ParquetTextSource, config: PreprocessingConfig
     past one, is read in bounded batches."""
     workers = min(available_cpu_count(), max(1, resolve_map_num_proc(config.num_proc)))
     with pq.ParquetFile(source.path, memory_map=True) as reader:
-        metadata = read_text_page_metadata(source.path, reader, config.text_field, workers) or reader.metadata
-        windows = row_group_windows(metadata, config.text_field)
-        if windows is None or len(windows) < 2:
-            yield ParquetTextSource(source.path, source.column_names, reader, _parquet_batches(reader, config))
-            return
         # Decoders use the CPUs that the single-threaded tokenizer build leaves idle; at most 16 windows are read
         # ahead.
         decode_workers = min(workers, 16)
+        metadata = read_text_page_metadata(source.path, reader, config.text_field, decode_workers) or reader.metadata
+        windows = row_group_windows(metadata, config.text_field, decode_workers)
+        if windows is None or len(windows) < 2:
+            yield ParquetTextSource(source.path, source.column_names, reader, _parquet_batches(reader, config))
+            return
         local = threading.local()
         with ExitStack() as readers, ThreadPoolExecutor(max_workers=decode_workers) as decoders:
 
