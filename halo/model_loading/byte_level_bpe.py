@@ -1,6 +1,7 @@
-"""Halo's byte-level BPE encoder (``csrc/byte_level_bpe.c``) for raw-text bakes of tokenizer.json files that split on
-the Tekken, the o200k or Qwen's regex, optionally after NFC. Under ``HALO_RAW_TEXT_GIGATOKEN`` the source compiles in the background from import
-(``LaunchLibrary``); the object it loads mirrors the Gigatoken calls ``encode_gigatoken_documents`` makes."""
+"""Halo's BPE encoder (``csrc/byte_level_bpe.c``) for raw-text bakes of byte-level tokenizer.json files that split on
+the Tekken, the o200k or Qwen's regex (optionally after NFC), and of SentencePiece-style ones with byte fallback. Under
+``HALO_RAW_TEXT_GIGATOKEN`` the source compiles in the background from import (``LaunchLibrary``); the object it loads
+mirrors the Gigatoken calls ``encode_gigatoken_documents`` makes."""
 
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ _SOURCE = Path(__file__).with_name("csrc") / "byte_level_bpe.c"
 _MODEL_KEY = re.compile(rb'"model"\s*:\s*\{')
 _VOCAB_KEY = re.compile(rb'"vocab"\s*:\s*\{')
 _MERGES_KEY = re.compile(rb'"merges"\s*:\s*\[')
+_SENTENCEPIECE = 3  # SPLIT_NONE in the C source
 # The pre-tokenizer of each split the encoder implements, without ByteLevel's trim_offsets (it moves offsets, never
 # IDs) -> the split's mode in the C source.
 _PRE_TOKENIZERS = {
@@ -48,9 +50,19 @@ _PRE_TOKENIZERS = {
         sort_keys=True,
     ): mode
     for mode, split in enumerate((TEKKEN_SPLIT, O200K_SPLIT, QWEN_SPLIT))
+} | {  # SentencePiece-style: a no-op after its normalizer
+    json.dumps(
+        {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": False},
+        sort_keys=True,
+    ): _SENTENCEPIECE
 }
 _NORMALIZERS = {None: 0, json.dumps({"type": "NFC"}): 1}
+_SENTENCEPIECE_NORMALIZER = json.dumps(
+    {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"}, sort_keys=True
+)
 _MODEL_HEAD = {"type": "BPE", "dropout": None, "unk_token": None, "fuse_unk": False, "byte_fallback": False}
+# Every byte has its <0xXX> token, checked at load, so the unknown token never appears.
+_SENTENCEPIECE_HEAD = {"type": "BPE", "dropout": None, "byte_fallback": True}
 _EMPTY_AFFIXES = ("continuing_subword_prefix", "end_of_word_suffix")  # None or "": either adds nothing
 _ADDED_TOKEN_FLAGS = ("single_word", "lstrip", "rstrip", "normalized")
 
@@ -181,14 +193,20 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
     # The post-processor only adds special tokens, which raw-document encodes leave out.
     split = _PRE_TOKENIZERS.get(json.dumps(_without_trim_offsets(header.get("pre_tokenizer")), sort_keys=True))
     normalizer = header.get("normalizer")
-    nfc = _NORMALIZERS.get(normalizer if normalizer is None else json.dumps(normalizer, sort_keys=True))
+    normalizer = normalizer if normalizer is None else json.dumps(normalizer, sort_keys=True)
+    if split == _SENTENCEPIECE:
+        nfc = 0 if normalizer == _SENTENCEPIECE_NORMALIZER else None
+        model_head, free_keys = _SENTENCEPIECE_HEAD, {"unk_token", "fuse_unk"}
+    else:
+        nfc = _NORMALIZERS.get(normalizer)
+        model_head, free_keys = _MODEL_HEAD, set()
     if (
         added is None
         or split is None
         or nfc is None
-        or {key: head.get(key) for key in _MODEL_HEAD} != _MODEL_HEAD
+        or {key: head.get(key) for key in model_head} != model_head
         or any(head.get(key) for key in _EMPTY_AFFIXES)
-        or head.keys() - {*_MODEL_HEAD, *_EMPTY_AFFIXES, "ignore_merges"}
+        or head.keys() - {*model_head, *_EMPTY_AFFIXES, *free_keys, "ignore_merges"}
     ):
         return None
     special_data = np.frombuffer(b"".join(content for content, _ in added) or b"\0", dtype=np.uint8)
@@ -210,7 +228,8 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
     tokenizer = ByteLevelBPE(
         library, handle, max(vocab_entries, int(special_ids.max(initial=-1)) + 1), merges.end() - 1
     )
-    # Merges outside the vocabulary, non-byte-level entries and unmapped bytes would all need Gigatoken's rules.
-    if library.bpe_stat(handle, 2) or library.bpe_stat(handle, 3) or library.bpe_stat(handle, 5):
+    # Merges outside the vocabulary, non-byte-level entries, unmapped bytes and a word split that a SentencePiece entry
+    # could cross unseen would all need Gigatoken's rules.
+    if any(library.bpe_stat(handle, stat) for stat in (2, 3, 5, 7)):
         return None
     return tokenizer
