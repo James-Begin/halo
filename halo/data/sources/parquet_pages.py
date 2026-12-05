@@ -142,7 +142,13 @@ class _PageWindow:
     codec: int
 
 
-def _column_windows(source: mmap.mmap, column, footer_offset: int, rows: int) -> Iterator[_PageWindow]:
+def _window_bytes(metadata: pq.FileMetaData, leaf: int, windows: int) -> int:
+    # Up to one window per decoder, so the first wave decodes the whole file and the first window lands sooner.
+    total = sum(metadata.row_group(i).column(leaf).total_compressed_size for i in range(metadata.num_row_groups))
+    return min(_DECODE_WINDOW_BYTES, max(1, -(-total // windows)))
+
+
+def _column_windows(source: mmap.mmap, column, footer_offset: int, rows: int, budget: int) -> Iterator[_PageWindow]:
     codec = _CODECS.get(column.compression)
     if codec is None or column.file_path or column.num_values != rows:
         raise _UnsupportedPages("unsupported column chunk")
@@ -171,10 +177,7 @@ def _column_windows(source: mmap.mmap, column, footer_offset: int, rows: int) ->
             if (
                 encoding == _PLAIN
                 and count
-                and (
-                    compressed + comp + header > _DECODE_WINDOW_BYTES
-                    or uncompressed + raw + header > _MAX_UNCOMPRESSED_WINDOW
-                )
+                and (compressed + comp + header > budget or uncompressed + raw + header > _MAX_UNCOMPRESSED_WINDOW)
             ):
                 yield _PageWindow(data_offset, dictionary, compressed, uncompressed, count, codec)
                 data_offset, dictionary = offset, None
@@ -215,8 +218,8 @@ def _row_group(window: _PageWindow, field: bytes) -> bytes:
 
 
 def read_text_page_metadata(path: str, reader: pq.ParquetFile, name: str, workers: int) -> pq.FileMetaData | None:
-    """Project a flat text column into independently decodable page windows of every row group, without rewriting
-    any pages."""
+    """Project a flat text column into independently decodable page windows of every row group, at most about one
+    window per worker, without rewriting any pages."""
     if workers < 2 or "." in name:
         return None  # A dotted name can be indistinguishable from a nested leaf in the Parquet schema.
     schema = reader.schema
@@ -227,6 +230,7 @@ def read_text_page_metadata(path: str, reader: pq.ParquetFile, name: str, worker
     if field.max_repetition_level or field.max_definition_level > 1 or field.physical_type != "BYTE_ARRAY":
         return None
     metadata = reader.metadata
+    budget = _window_bytes(metadata, leaf, workers)
     try:
         with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as source:
             if source[:4] != b"PAR1" or source[-4:] != b"PAR1":
@@ -235,7 +239,7 @@ def read_text_page_metadata(path: str, reader: pq.ParquetFile, name: str, worker
             windows = []
             for index in range(metadata.num_row_groups):
                 group = metadata.row_group(index)
-                windows.extend(_column_windows(source, group.column(leaf), footer_offset, group.num_rows))
+                windows.extend(_column_windows(source, group.column(leaf), footer_offset, group.num_rows, budget))
     except _UnsupportedPages:
         return None
     if len(windows) < 2:
@@ -258,11 +262,13 @@ def read_text_page_metadata(path: str, reader: pq.ParquetFile, name: str, worker
     return pq.read_metadata(pa.BufferReader(b"PAR1" + footer + struct.pack("<I", len(footer)) + b"PAR1"))
 
 
-def row_group_windows(metadata: pq.FileMetaData, name: str) -> list[list[int]] | None:
-    """Consecutive row groups merged up to a decode window of ``name``'s bytes, so a file of many small row groups is
-    not encoded in as many small calls; ``None`` when one row group alone decodes past a window."""
+def row_group_windows(metadata: pq.FileMetaData, name: str, workers: int) -> list[list[int]] | None:
+    """Consecutive row groups merged up to a decode window of ``name``'s bytes, about one per worker at most, so a file
+    of many small row groups is not encoded in as many small calls; ``None`` when one row group alone decodes past a
+    window."""
     schema = metadata.schema
     leaf = next(i for i in range(len(schema)) if schema.column(i).path == name)
+    budget = _window_bytes(metadata, leaf, workers)
     windows: list[list[int]] = []
     compressed = uncompressed = 0
     for index in range(metadata.num_row_groups):
@@ -271,7 +277,7 @@ def row_group_windows(metadata: pq.FileMetaData, name: str) -> list[list[int]] |
             return None
         if (
             not windows
-            or compressed + column.total_compressed_size > _DECODE_WINDOW_BYTES
+            or compressed + column.total_compressed_size > budget
             or uncompressed + column.total_uncompressed_size > _MAX_UNCOMPRESSED_WINDOW
         ):
             windows.append([])
