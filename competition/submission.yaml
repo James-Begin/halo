@@ -170,7 +170,7 @@ writeup: "https://huggingface.co/spaces/JamesBegin/halo-raw-text-bakes"         
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json"]       # paths with logs, traces or profiles
 agents: [{name: "omp", model: "litellm/bedrock-mantle-gpt-6-2-astra-1m"}, {name: "Codex", model: "GPT-6"}, {name: "Claude Code", model: "claude-opus-5-5"}]
-notes: "The row is CPU only and records no GPU, so run.hardware names the machine (README, Measuring an optimization). run.minutes: 47 s for run.command from an empty root and HF cache, download included. Outputs matched the base batch digest on eight other Parquet layouts of the sample (row groups, encodings, codecs, string types, a 10k-row subset)."           # free form: anything else the judges should know
+notes: "The row is CPU only and records no GPU, so run.hardware names the machine (README, Measuring an optimization). Halo's C byte-level BPE matched Hugging Face Tokenizers' IDs for this model on all 100,000 documents of the sample. run.minutes: 47 s for run.command from an empty root and HF cache, download included. Outputs matched the base batch digest on eight other Parquet layouts of the sample (row groups, encodings, codecs, string types, a 10k-row subset)."           # free form: anything else the judges should know
 limitations: "Streaming applies to packed raw text from a single local Parquet file with no test split."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
