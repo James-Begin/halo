@@ -1,6 +1,7 @@
 // Byte-level BPE for raw-document bakes (byte_level_bpe.py): the Tekken split regex of Mistral and Nemotron
-// tokenizer.json files, ByteLevel without its own regex, optional ignore_merges, and added tokens matched
-// leftmost-longest before the split, as Hugging Face Tokenizers does. Plain C and pthreads, compiled at import.
+// tokenizer.json files or the o200k one of gpt-oss and its kin, ByteLevel without its own regex, optional
+// ignore_merges, and added tokens matched leftmost-longest before the split, as Hugging Face Tokenizers does. Plain C
+// and pthreads, compiled at import.
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -20,12 +21,17 @@ enum { C_LU = 1, C_LL = 2, C_LT = 4, C_LM = 8, C_LO = 16, C_M = 32, C_N = 64, C_
 #define F_CRLF 0x100
 #define F_SPACE 0x200
 #define F_SLASH 0x400
+#define F_APOS 0x800
+// Bits 12-14: which letter of a contraction suffix ('s|'t|'re|'ve|'m|'ll|'d, any case) a char can be.
+enum { K_STMD = 1, K_R, K_E, K_V, K_L };
+#define KIND(fl) ((fl) >> 12 & 7)
 enum { A_UP = 1, A_LO = 2, A_DIG = 4, A_WS = 8, A_CRLF = 16, A_PUNCT = 32, A_HI = 64 };
 #define A_LET (A_UP | A_LO)
 
 static uint8_t g_bmp[65536];  // classes of the Basic Multilingual Plane
 static uint8_t g_asc[256];    // ASCII byte classes; A_HI for any byte of a multi-byte character
 static int16_t g_inv[324];    // byte-level alphabet code point -> byte, -1 outside it
+static uint8_t g_kind[128];   // ASCII char -> its contraction letter kind
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 
 static uint8_t class_slow(uint32_t cp) {
@@ -51,6 +57,9 @@ static void init_tables(void) {
         if (!(k & (C_WS | C_L | C_N))) f |= A_PUNCT;
         g_asc[c] = f;
     }
+    const char* kinds[] = {"stmd", "r", "e", "v", "l"};
+    for (int k = 0; k < 5; ++k)
+        for (const char* c = kinds[k]; *c; ++c) g_kind[(int)*c] = g_kind[*c - 32] = (uint8_t)(k + 1);
     // GPT-2's bytes_to_unicode: printable Latin-1 bytes spell themselves, the rest take code points from 256 up.
     for (int i = 0; i < 324; ++i) g_inv[i] = -1;
     int n = 0;
@@ -131,7 +140,7 @@ typedef struct {
     ShortSlot* short_slots; size_t short_mask;
     MergeSlot* merges; size_t merge_mask;
     int32_t byte_id[256];
-    int ignore_merges;
+    int ignore_merges, o200k;
     uint8_t sp_first[256], sp_last[256], sp_pair[8192];
     size_t sp_min, sp_max;
     int sp_distinct; uint8_t sp_byte[2];
@@ -209,12 +218,13 @@ static int to_raw(const Buf* key, Buf* raw) {
 // ---------------------------------------------------------------- load
 // vocab: the model's "vocab" object (on its '{'); merges: its "merges" array (on its '['). Added tokens come as
 // raw bytes back to back (special_offsets has special_count + 1 entries). The caller checks bpe_stat before use.
-void* bpe_load(const char* vocab, const char* merges, int ignore_merges, const uint8_t* special_data,
+void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int o200k, const uint8_t* special_data,
                const int64_t* special_offsets, const int32_t* special_ids, int special_count) {
     pthread_once(&g_once, init_tables);
     Tok* t = (Tok*)calloc(1, sizeof(Tok));
     pthread_mutex_init(&t->lock, 0);
     t->ignore_merges = ignore_merges;
+    t->o200k = o200k;
     Buf key = {0}, raw = {0};
     {
         uint32_t max_id = 0;
@@ -479,27 +489,46 @@ static inline void encode_piece(Worker* w, const uint8_t* s, size_t m, size_t av
     if (n <= 3) { u->k0 = k0; u->k1 = k1; u->len = (uint8_t)m; u->n = (uint8_t)n; memcpy(u->tok, w->out->p + start, n * 4); }
 }
 
-// ---------------------------------------------------------------- the split regex
-//   [^\r\n\p{L}\p{N}]?[U]*[W]+ | [^\r\n\p{L}\p{N}]?[U]+[W]* | \p{N} | ' '?[^\s\p{L}\p{N}]+[\r\n/]*
+// ---------------------------------------------------------------- the split regexes
+// Tekken: [^\r\n\p{L}\p{N}]?[U]*[W]+ | [^\r\n\p{L}\p{N}]?[U]+[W]* | \p{N} | ' '?[^\s\p{L}\p{N}]+[\r\n/]*
 //   | \s*[\r\n]+ | \s+(?!\S) | \s+
 // with U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and W = [\p{Ll}\p{Lm}\p{Lo}\p{M}], leftmost-first with backtracking.
+// o200k: the same with (?i:'s|'t|'re|'ve|'m|'ll|'d)? after both letter branches and \p{N}{1,3} for \p{N}.
 // Returns the end char index of the match at char i of f[0, n), or -1; *hit is set when it looked past n.
-static long match_at(const uint16_t* f, long n, long i, int* hit) {
+// The length of (?i:'s|'t|'re|'ve|'m|'ll|'d) at char k, 0 when none matches. U+017F folds to s.
+static long contraction(const uint16_t* f, long n, long k, int* hit) {
+#define KIND_AT(k) ((k) < n ? KIND(f[k]) : (*hit = 1, 0))
+    if (!((k) < n ? (f[k] & F_APOS) : (*hit = 1, 0))) return 0;
+    int a = KIND_AT(k + 1);
+    if (a == K_STMD) return 2;
+    if (a == K_R || a == K_V) return KIND_AT(k + 2) == K_E ? 3 : 0;
+    if (a == K_L) return KIND_AT(k + 2) == K_L ? 3 : 0;
+    return 0;
+#undef KIND_AT
+}
+
+static long match_at(const uint16_t* f, long n, long i, int o200k, int* hit) {
 #define IS(k, bits) ((k) < n ? (f[k] & (bits)) : (*hit = 1, 0))
+#define KIND_AT(k) ((k) < n ? KIND(f[k]) : (*hit = 1, 0))
+#define SUFFIX(k) (o200k ? (k) + contraction(f, n, k, hit) : (k))
 #define ISP(k) ((k) < n ? !(f[k] & (F_CRLF | C_L | C_N)) : (*hit = 1, 0))
 #define ISB(k) ((k) < n ? !(f[k] & (C_WS | C_L | C_N)) : (*hit = 1, 0))
     for (int p = ISP(i) ? 1 : 0; p >= 0; --p) {
         long s = i + p, a = s;
         while (IS(a, C_U)) ++a;
         for (long k = a; k >= s; --k)
-            if (IS(k, C_W)) { long j = k; while (IS(j, C_W)) ++j; return j; }
+            if (IS(k, C_W)) { long j = k; while (IS(j, C_W)) ++j; return SUFFIX(j); }
     }
     for (int p = ISP(i) ? 1 : 0; p >= 0; --p) {
         long s = i + p, a = s;
         while (IS(a, C_U)) ++a;
-        if (a > s) { while (IS(a, C_W)) ++a; return a; }
+        if (a > s) { while (IS(a, C_W)) ++a; return SUFFIX(a); }
     }
-    if (IS(i, C_N)) return i + 1;
+    if (IS(i, C_N)) {
+        long j = i + 1;
+        if (o200k) while (j < i + 3 && IS(j, C_N)) ++j;
+        return j;
+    }
     for (int p = IS(i, F_SPACE) ? 1 : 0; p >= 0; --p) {
         long s = i + p, a = s;
         while (ISB(a)) ++a;
@@ -515,6 +544,8 @@ static long match_at(const uint16_t* f, long n, long i, int* hit) {
 #undef IS
 #undef ISP
 #undef ISB
+#undef KIND_AT
+#undef SUFFIX
 }
 
 // s[0, len) -> per-char class flags and byte offsets; returns the char count. A truncated sequence counts as one byte.
@@ -532,6 +563,8 @@ static long decode(Worker* w, const uint8_t* s, size_t len) {
         else if (l == 4) c = (c & 7) << 18 | (s[p + 1] & 63) << 12 | (s[p + 2] & 63) << 6 | (s[p + 3] & 63);
         uint16_t fl = c < 0x110000 ? class_of(c) : 0;
         if (c == '\r' || c == '\n') fl |= F_CRLF; else if (c == ' ') fl |= F_SPACE; else if (c == '/') fl |= F_SLASH;
+        else if (c == '\'') fl |= F_APOS;
+        fl |= (uint16_t)((c < 128 ? g_kind[c] : c == 0x17F ? K_STMD : 0) << 12);
         w->fl[n] = fl; w->off[n] = (uint32_t)p; ++n; p += l;
     }
     w->off[n] = (uint32_t)len;
@@ -545,13 +578,23 @@ static size_t slow_match(Worker* w, const uint8_t* s, size_t len, size_t i) {
         while (e < len && (s[e] & 0xC0) == 0x80) ++e;
         long n = decode(w, s + i, e - i);
         int hit = 0;
-        long j = match_at(w->fl, n, 0, &hit);
+        long j = match_at(w->fl, n, 0, w->t->o200k, &hit);
         if (e == len || !hit) return i + (j < 0 ? w->off[1] : w->off[j]);
     }
 }
 
-// The same regex where only ASCII decides it: the match end, or 0 when a non-ASCII byte could change it.
-static inline size_t fast_match(const uint8_t* s, size_t len, size_t i) {
+// The length of an ASCII contraction suffix at s[b], or -1 when a non-ASCII char (U+017F) could be one.
+static inline long ascii_contraction(const uint8_t* s, size_t len, size_t b) {
+    if (b + 1 >= len || s[b] != '\'') return 0;
+    if (s[b + 1] >= 0x80) return -1;
+    int a = g_kind[s[b + 1]], c = b + 2 < len && s[b + 2] < 0x80 ? g_kind[s[b + 2]] : 0;
+    if (a == K_STMD) return 2;
+    if (a == K_R || a == K_V) return c == K_E ? 3 : 0;
+    return a == K_L && c == K_L ? 3 : 0;
+}
+
+// The same regexes where only ASCII decides them: the match end, or 0 when a non-ASCII byte could change it.
+static inline size_t fast_match(const uint8_t* s, size_t len, size_t i, int o200k) {
     const uint8_t* A = g_asc;
     uint8_t c = A[s[i]];
     if (c & A_HI) return 0;
@@ -562,6 +605,7 @@ static inline size_t fast_match(const uint8_t* s, size_t len, size_t i) {
         if (c1 & A_LET) k = i + 1;
     }
     if (A[s[k]] & A_LET) {  // [A-Z]*[a-z]+ or [A-Z]+[a-z]*
+        size_t b = 0;
 #ifdef __AVX2__
         if (k + 32 <= len) {
             __m256i x = _mm256_loadu_si256((const __m256i*)(s + k));
@@ -570,20 +614,26 @@ static inline size_t fast_match(const uint8_t* s, size_t len, size_t i) {
             uint32_t L = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(dl, _mm256_set1_epi8(25)), dl));
             uint32_t a_off = (uint32_t)__builtin_ctz(~U | 0x80000000u);
             uint32_t rest = ~(L >> a_off) & (0xFFFFFFFFu >> a_off);
-            if (a_off < 31 && rest) {
-                size_t b = k + a_off + (uint32_t)__builtin_ctz(rest);
-                return A[s[b]] & A_HI ? 0 : b;
-            }
+            if (a_off < 31 && rest) b = k + a_off + (uint32_t)__builtin_ctz(rest);
         }
 #endif
-        size_t a = k, b;
-        while (a < len && (A[s[a]] & A_UP)) ++a;
-        b = a;
-        while (b < len && (A[s[b]] & A_LO)) ++b;
+        if (!b) {
+            size_t a = k;
+            while (a < len && (A[s[a]] & A_UP)) ++a;
+            b = a;
+            while (b < len && (A[s[b]] & A_LO)) ++b;
+        }
         if (b < len && (A[s[b]] & A_HI)) return 0;
-        return b;
+        if (!o200k) return b;
+        long x = ascii_contraction(s, len, b);
+        return x < 0 ? 0 : b + (size_t)x;
     }
-    if (c & A_DIG) return i + 1;
+    if (c & A_DIG) {
+        if (!o200k) return i + 1;
+        size_t j = i + 1;
+        while (j < i + 3 && j < len && (A[s[j]] & A_DIG)) ++j;
+        return j < i + 3 && j < len && (A[s[j]] & A_HI) ? 0 : j;
+    }
     if (s[i] == ' ' || (c & A_PUNCT)) {  // ' '?[^\s\p{L}\p{N}]+[\r\n/]*
         size_t s0 = s[i] == ' ' ? i + 1 : i, b = s0;
         while (b < len && (A[s[b]] & A_PUNCT)) ++b;
@@ -604,7 +654,7 @@ static inline size_t fast_match(const uint8_t* s, size_t len, size_t i) {
 
 static void encode_segment(Worker* w, const uint8_t* s, size_t len) {
     for (size_t i = 0; i < len;) {
-        size_t j = fast_match(s, len, i);
+        size_t j = fast_match(s, len, i, w->t->o200k);
         if (!j) j = slow_match(w, s, len, i);
         encode_piece(w, s + i, j - i, len - i);
         i = j;
