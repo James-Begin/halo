@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
@@ -330,20 +331,31 @@ typedef struct {
     int32_t *ids, *nx, *pv; uint64_t* heap; size_t icap;
     PieceSlot* pieces;
     WordSlot* words; size_t words_used; Buf word_keys; I32 word_ids;
+    void* tables; size_t tables_len;  // one mapping holds pieces and words
     I32* out;
 } Worker;
 
+// The two caches (8 MB) come zeroed from one anonymous mapping on 2 MB boundaries advised as huge pages: in 4 KB pages
+// their first touches fault thousands of times per thread, which made a call's first window twice as slow.
 static Worker* worker_new(const Tok* t) {
     Worker* w = (Worker*)calloc(1, sizeof(Worker));
     w->t = t;
-    w->pieces = (PieceSlot*)aligned_alloc(64, sizeof(PieceSlot) << PIECE_BITS);
-    memset(w->pieces, 0, sizeof(PieceSlot) << PIECE_BITS);
-    w->words = (WordSlot*)calloc(1u << WORD_BITS, sizeof(WordSlot));
+    size_t huge = 2u << 20, pieces = sizeof(PieceSlot) << PIECE_BITS, words = sizeof(WordSlot) << WORD_BITS;
+    w->tables_len = pieces + words + huge;
+    uint8_t* map = mmap(0, w->tables_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED) abort();
+    w->tables = map;
+    uint8_t* a = (uint8_t*)(((uintptr_t)map + huge - 1) & ~(uintptr_t)(huge - 1));
+#ifdef MADV_HUGEPAGE
+    madvise(a, pieces + words, MADV_HUGEPAGE);
+#endif
+    w->pieces = (PieceSlot*)a;
+    w->words = (WordSlot*)(a + pieces);
     return w;
 }
 static void worker_free(Worker* w) {
     free(w->fl); free(w->off); free(w->ids); free(w->nx); free(w->pv); free(w->heap);
-    free(w->pieces); free(w->words); free(w->word_keys.p); free(w->word_ids.p); free(w);
+    munmap(w->tables, w->tables_len); free(w->word_keys.p); free(w->word_ids.p); free(w);
 }
 
 static void heap_push(uint64_t* h, size_t* n, uint64_t x) {
@@ -648,7 +660,7 @@ static void encode_doc(Worker* w, const uint8_t* s, size_t len) {
 }
 
 // ---------------------------------------------------------------- batch API
-#define CHUNK 128  // documents a thread takes at a time
+#define CHUNK 32  // documents a thread takes at a time; smaller leaves threads idle at a call's end for less long
 typedef struct {
     Tok* t; const uint8_t* data; const int64_t* offs; int64_t n_docs;
     int64_t* counts; I32* chunks; int64_t n_chunks; int64_t next; int wid;
@@ -702,12 +714,32 @@ int64_t bpe_result_total(void* r) {
     return s;
 }
 
-// Ids back to back, and n_docs + 1 offsets into them.
-void bpe_result_copy(void* r, int32_t* ids, int64_t* offsets) {
-    Job* j = (Job*)r; int64_t s = 0;
+#define COPY_THREADS 8  // the copy is bound by memory bandwidth, which 8 threads reach
+typedef struct { const Job* j; int32_t* ids; int64_t* starts; int64_t next; } Copy;
+
+static void* copy_chunks(void* arg) {
+    Copy* c = (Copy*)arg;
+    for (;;) {
+        int64_t k = __atomic_fetch_add(&c->next, 1, __ATOMIC_RELAXED);
+        if (k >= c->j->n_chunks) return 0;
+        memcpy(c->ids + c->starts[k], c->j->chunks[k].p, c->j->chunks[k].n * 4);
+    }
+}
+
+// Ids back to back, and n_docs + 1 offsets into them, copied on up to `threads` threads.
+void bpe_result_copy(void* r, int32_t* ids, int64_t* offsets, int threads) {
+    Job* j = (Job*)r;
     offsets[0] = 0;
     for (int64_t d = 0; d < j->n_docs; ++d) offsets[d + 1] = offsets[d] + j->counts[d];
-    for (int64_t c = 0; c < j->n_chunks; ++c) { memcpy(ids + s, j->chunks[c].p, j->chunks[c].n * 4); s += (int64_t)j->chunks[c].n; }
+    Copy c = {j, ids, (int64_t*)malloc((j->n_chunks + 1) * 8), 0};
+    for (int64_t k = 0, s = 0; k < j->n_chunks; ++k) { c.starts[k] = s; s += (int64_t)j->chunks[k].n; }
+    if (threads > COPY_THREADS) threads = COPY_THREADS;
+    if (threads > j->n_chunks) threads = (int)j->n_chunks;
+    pthread_t tid[COPY_THREADS];
+    for (int i = 1; i < threads; ++i) pthread_create(&tid[i], 0, copy_chunks, &c);
+    copy_chunks(&c);
+    for (int i = 1; i < threads; ++i) pthread_join(tid[i], 0);
+    free(c.starts);
 }
 
 void bpe_result_free(void* r) {
