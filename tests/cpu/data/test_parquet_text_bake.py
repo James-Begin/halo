@@ -199,6 +199,24 @@ def test_decoders_read_through_their_own_parquet_file(tmp_path, monkeypatch):
     assert all(len(threads) == 1 for threads in readers.values())
 
 
+def test_decoded_windows_come_from_arrow_jemalloc_pool_until_the_prefetch_ends(tmp_path):
+    if "jemalloc" not in pa.supported_memory_backends():
+        pytest.skip("this Arrow build has no jemalloc pool")
+    path = tmp_path / "corpus.parquet"
+    texts = [f"document {index} " * 9 for index in range(4000)]
+    pq.write_table(pa.table({"text": texts}), path, row_group_size=300, use_dictionary=False, data_page_size=1024)
+    config = PreprocessingConfig(model_name_or_path="unused", mode="text", pack_sequences=True, num_proc=4)
+    default = pa.default_memory_pool()
+    jemalloc = pa.jemalloc_memory_pool()
+    held = jemalloc.bytes_allocated()
+    with parquet_text.prefetch_parquet_text(parquet_text.ParquetTextSource(str(path), ["text"]), config) as prefetched:
+        assert pa.default_memory_pool().backend_name == "jemalloc"
+        batches = list(prefetched.batches)
+        assert jemalloc.bytes_allocated() - held >= sum(batch.nbytes for batch in batches) // 2
+    assert pa.default_memory_pool().backend_name == default.backend_name
+    assert [text for batch in batches for text in batch.column(0).to_pylist()] == texts
+
+
 def test_a_file_below_one_window_per_worker_still_splits_across_the_workers(tmp_path):
     path = tmp_path / "corpus.parquet"
     texts = [f"document {index} " * 9 for index in range(4000)]

@@ -43,6 +43,8 @@ from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effor
 # Encode several packing units per native call, but keep the original packing boundaries after rejection.
 _READ_BATCH_ROWS = 4 * PACK_BATCH_ROWS
 _READ_AHEAD_BATCHES = 4
+# How long Arrow's jemalloc pool holds a freed page before it returns the page to the kernel.
+_JEMALLOC_DECAY_MS = 10_000
 
 
 @dataclass(frozen=True)
@@ -83,12 +85,29 @@ def _parquet_batches(reader: pq.ParquetFile, config: PreprocessingConfig) -> Ite
 
 
 @contextmanager
+def _jemalloc_pool() -> Iterator[None]:
+    # Windows, token lists and packed rows are allocated and freed on different threads all bake long. Arrow's
+    # jemalloc pool reuses their pages while it holds them; the default mimalloc pool returns freed pages to the kernel
+    # within milliseconds, and each one faults in again. The decay applies to arenas jemalloc creates from here on.
+    if "jemalloc" not in pa.supported_memory_backends():
+        yield
+        return
+    previous = pa.default_memory_pool()
+    pa.jemalloc_set_decay_ms(_JEMALLOC_DECAY_MS)
+    pa.set_memory_pool(pa.jemalloc_memory_pool())
+    try:
+        yield
+    finally:
+        pa.set_memory_pool(previous)
+
+
+@contextmanager
 def prefetch_parquet_text(source: ParquetTextSource, config: PreprocessingConfig) -> Iterator[ParquetTextSource]:
     """Decode source-ordered windows ahead of tokenizer setup and encoding: independent page groups where the layout
     permits, else runs of the file's own row groups. A file that fits one window, or a row group that alone decodes
     past one, is read in bounded batches."""
     workers = min(available_cpu_count(), max(1, resolve_map_num_proc(config.num_proc)))
-    with pq.ParquetFile(source.path, memory_map=True) as reader:
+    with _jemalloc_pool(), pq.ParquetFile(source.path, memory_map=True) as reader:
         # Decoders use the CPUs that the single-threaded tokenizer build leaves idle; at most 16 windows are read
         # ahead.
         decode_workers = min(workers, 16)
