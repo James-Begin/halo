@@ -1,7 +1,7 @@
 // Byte-level BPE for raw-document bakes (byte_level_bpe.py): the Tekken split regex of Mistral and Nemotron
-// tokenizer.json files or the o200k one of gpt-oss and its kin, ByteLevel without its own regex, optional
-// ignore_merges, and added tokens matched leftmost-longest before the split, as Hugging Face Tokenizers does. Plain C
-// and pthreads, compiled at import.
+// tokenizer.json files, the o200k one of gpt-oss and its kin or Qwen's, an optional NFC normalizer, ByteLevel without
+// its own regex, optional ignore_merges, and added tokens matched leftmost-longest before the split, as Hugging Face
+// Tokenizers does. Plain C and pthreads, compiled at import.
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -24,6 +24,7 @@ enum { C_LU = 1, C_LL = 2, C_LT = 4, C_LM = 8, C_LO = 16, C_M = 32, C_N = 64, C_
 #define F_APOS 0x800
 // Bits 12-14: which letter of a contraction suffix ('s|'t|'re|'ve|'m|'ll|'d, any case) a char can be.
 enum { K_STMD = 1, K_R, K_E, K_V, K_L };
+enum { SPLIT_TEKKEN, SPLIT_O200K, SPLIT_QWEN };
 #define KIND(fl) ((fl) >> 12 & 7)
 enum { A_UP = 1, A_LO = 2, A_DIG = 4, A_WS = 8, A_CRLF = 16, A_PUNCT = 32, A_HI = 64 };
 #define A_LET (A_UP | A_LO)
@@ -32,6 +33,8 @@ static uint8_t g_bmp[65536];  // classes of the Basic Multilingual Plane
 static uint8_t g_asc[256];    // ASCII byte classes; A_HI for any byte of a multi-byte character
 static int16_t g_inv[324];    // byte-level alphabet code point -> byte, -1 outside it
 static uint8_t g_kind[128];   // ASCII char -> its contraction letter kind
+static uint8_t g_ccc[65536];  // canonical combining classes of the Basic Multilingual Plane
+static uint8_t g_unsafe[8192];  // bit per BMP code point that fails NFC's quick check
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 
 static uint8_t class_slow(uint32_t cp) {
@@ -44,8 +47,33 @@ static uint8_t class_slow(uint32_t cp) {
 }
 static inline uint8_t class_of(uint32_t cp) { return cp < 65536 ? g_bmp[cp] : class_slow(cp); }
 
+static uint8_t ccc_slow(uint32_t cp) {
+    int lo = 0, hi = UNICODE_CCC_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (UNICODE_CCC[mid][0] == cp) return (uint8_t)UNICODE_CCC[mid][1];
+        if (UNICODE_CCC[mid][0] < cp) lo = mid + 1; else hi = mid - 1;
+    }
+    return 0;
+}
+static int unsafe_slow(uint32_t cp) {
+    int lo = 0, hi = UNICODE_NFC_UNSAFE_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (cp < UNICODE_NFC_UNSAFE[mid][0]) hi = mid - 1;
+        else if (cp > UNICODE_NFC_UNSAFE[mid][1]) lo = mid + 1;
+        else return 1;
+    }
+    return 0;
+}
+static inline uint8_t ccc_of(uint32_t cp) { return cp < 65536 ? g_ccc[cp] : ccc_slow(cp); }
+static inline int unsafe_of(uint32_t cp) { return cp < 65536 ? g_unsafe[cp >> 3] >> (cp & 7) & 1 : unsafe_slow(cp); }
+
 static void init_tables(void) {
-    for (uint32_t cp = 0; cp < 65536; ++cp) g_bmp[cp] = class_slow(cp);
+    for (uint32_t cp = 0; cp < 65536; ++cp) {
+        g_bmp[cp] = class_slow(cp); g_ccc[cp] = ccc_slow(cp);
+        if (unsafe_slow(cp)) g_unsafe[cp >> 3] |= (uint8_t)(1 << (cp & 7));
+    }
     for (int c = 0; c < 256; ++c) {
         if (c >= 128) { g_asc[c] = A_HI; continue; }
         uint8_t k = g_bmp[c], f = 0;
@@ -140,7 +168,7 @@ typedef struct {
     ShortSlot* short_slots; size_t short_mask;
     MergeSlot* merges; size_t merge_mask;
     int32_t byte_id[256];
-    int ignore_merges, o200k;
+    int ignore_merges, split, nfc;
     uint8_t sp_first[256], sp_last[256], sp_pair[8192];
     size_t sp_min, sp_max;
     int sp_distinct; uint8_t sp_byte[2];
@@ -222,13 +250,14 @@ static int to_raw(const Buf* key, Buf* raw) {
 // ---------------------------------------------------------------- load
 // vocab: the model's "vocab" object (on its '{'); merges: its "merges" array (on its '['). Added tokens come as
 // raw bytes back to back (special_offsets has special_count + 1 entries). The caller checks bpe_stat before use.
-void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int o200k, const uint8_t* special_data,
-               const int64_t* special_offsets, const int32_t* special_ids, int special_count) {
+void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int split, int nfc,
+               const uint8_t* special_data, const int64_t* special_offsets, const int32_t* special_ids,
+               int special_count) {
     pthread_once(&g_once, init_tables);
     Tok* t = (Tok*)calloc(1, sizeof(Tok));
     pthread_mutex_init(&t->lock, 0);
     t->ignore_merges = ignore_merges;
-    t->o200k = o200k;
+    t->split = split; t->nfc = nfc;
     Buf key = {0}, raw = {0};
     {
         uint32_t max_id = 0;
@@ -383,6 +412,7 @@ typedef struct {
     PieceSlot* pieces;
     WordSlot* words; size_t words_used; Buf word_keys; I32 word_ids;
     void* tables; size_t tables_len;  // one mapping holds pieces and words
+    uint32_t* cps; size_t cps_cap; Buf norm;  // a segment's code points and NFC bytes
     I32* out;
 } Worker;
 
@@ -406,7 +436,7 @@ static Worker* worker_new(const Tok* t) {
 }
 static void worker_free(Worker* w) {
     free(w->fl); free(w->off); free(w->ids); free(w->nx); free(w->pv); free(w->heap);
-    munmap(w->tables, w->tables_len); free(w->word_keys.p); free(w->word_ids.p); free(w);
+    munmap(w->tables, w->tables_len); free(w->word_keys.p); free(w->word_ids.p); free(w->cps); free(w->norm.p); free(w);
 }
 
 static void heap_push(uint64_t* h, size_t* n, uint64_t x) {
@@ -535,6 +565,8 @@ static inline void encode_piece(Worker* w, const uint8_t* s, size_t m, size_t av
 //   | \s*[\r\n]+ | \s+(?!\S) | \s+
 // with U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and W = [\p{Ll}\p{Lm}\p{Lo}\p{M}], leftmost-first with backtracking.
 // o200k: the same with (?i:'s|'t|'re|'ve|'m|'ll|'d)? after both letter branches and \p{N}{1,3} for \p{N}.
+// Qwen: (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N} | ' '?[^\s\p{L}\p{N}]+[\r\n]* | the same three
+//   whitespace branches.
 // Returns the end char index of the match at char i of f[0, n), or -1; *hit is set when it looked past n.
 // The length of (?i:'s|'t|'re|'ve|'m|'ll|'d) at char k, 0 when none matches. U+017F folds to s.
 static long contraction(const uint16_t* f, long n, long k, int* hit) {
@@ -548,32 +580,40 @@ static long contraction(const uint16_t* f, long n, long k, int* hit) {
 #undef KIND_AT
 }
 
-static long match_at(const uint16_t* f, long n, long i, int o200k, int* hit) {
+static long match_at(const uint16_t* f, long n, long i, int split, int* hit) {
 #define IS(k, bits) ((k) < n ? (f[k] & (bits)) : (*hit = 1, 0))
 #define KIND_AT(k) ((k) < n ? KIND(f[k]) : (*hit = 1, 0))
-#define SUFFIX(k) (o200k ? (k) + contraction(f, n, k, hit) : (k))
+#define SUFFIX(k) (split == SPLIT_O200K ? (k) + contraction(f, n, k, hit) : (k))
 #define ISP(k) ((k) < n ? !(f[k] & (F_CRLF | C_L | C_N)) : (*hit = 1, 0))
 #define ISB(k) ((k) < n ? !(f[k] & (C_WS | C_L | C_N)) : (*hit = 1, 0))
-    for (int p = ISP(i) ? 1 : 0; p >= 0; --p) {
+    if (split == SPLIT_QWEN) {
+        long c = contraction(f, n, i, hit);
+        if (c) return i + c;
+        for (int p = ISP(i) ? 1 : 0; p >= 0; --p) {
+            long a = i + p;
+            while (IS(a, C_L)) ++a;
+            if (a > i + p) return a;
+        }
+    } else for (int p = ISP(i) ? 1 : 0; p >= 0; --p) {
         long s = i + p, a = s;
         while (IS(a, C_U)) ++a;
         for (long k = a; k >= s; --k)
             if (IS(k, C_W)) { long j = k; while (IS(j, C_W)) ++j; return SUFFIX(j); }
     }
-    for (int p = ISP(i) ? 1 : 0; p >= 0; --p) {
+    if (split != SPLIT_QWEN) for (int p = ISP(i) ? 1 : 0; p >= 0; --p) {
         long s = i + p, a = s;
         while (IS(a, C_U)) ++a;
         if (a > s) { while (IS(a, C_W)) ++a; return SUFFIX(a); }
     }
     if (IS(i, C_N)) {
         long j = i + 1;
-        if (o200k) while (j < i + 3 && IS(j, C_N)) ++j;
+        if (split == SPLIT_O200K) while (j < i + 3 && IS(j, C_N)) ++j;
         return j;
     }
     for (int p = IS(i, F_SPACE) ? 1 : 0; p >= 0; --p) {
         long s = i + p, a = s;
         while (ISB(a)) ++a;
-        if (a > s) { while (IS(a, F_CRLF | F_SLASH)) ++a; return a; }
+        if (a > s) { while (IS(a, split == SPLIT_QWEN ? F_CRLF : F_CRLF | F_SLASH)) ++a; return a; }
     }
     if (!IS(i, C_WS)) return -1;
     long a = i;
@@ -619,7 +659,7 @@ static size_t slow_match(Worker* w, const uint8_t* s, size_t len, size_t i) {
         while (e < len && (s[e] & 0xC0) == 0x80) ++e;
         long n = decode(w, s + i, e - i);
         int hit = 0;
-        long j = match_at(w->fl, n, 0, w->t->o200k, &hit);
+        long j = match_at(w->fl, n, 0, w->t->split, &hit);
         if (e == len || !hit) return i + (j < 0 ? w->off[1] : w->off[j]);
     }
 }
@@ -635,18 +675,27 @@ static inline long ascii_contraction(const uint8_t* s, size_t len, size_t b) {
 }
 
 // The same regexes where only ASCII decides them: the match end, or 0 when a non-ASCII byte could change it.
-static inline size_t fast_match(const uint8_t* s, size_t len, size_t i, int o200k) {
+static inline size_t fast_match(const uint8_t* s, size_t len, size_t i, int split) {
     const uint8_t* A = g_asc;
     uint8_t c = A[s[i]];
     if (c & A_HI) return 0;
+    if (split == SPLIT_QWEN && s[i] == '\'') {
+        long x = ascii_contraction(s, len, i);
+        if (x) return x < 0 ? 0 : i + (size_t)x;
+    }
     size_t k = i;
     if (!(c & (A_CRLF | A_LET | A_DIG)) && i + 1 < len) {  // [^\r\n\p{L}\p{N}]? ahead of a letter
         uint8_t c1 = A[s[i + 1]];
         if (c1 & A_HI) return 0;
         if (c1 & A_LET) k = i + 1;
     }
-    if (A[s[k]] & A_LET) {  // [A-Z]*[a-z]+ or [A-Z]+[a-z]*
+    if (A[s[k]] & A_LET) {  // [A-Z]*[a-z]+ or [A-Z]+[a-z]*, or Qwen's [A-Za-z]+
         size_t b = 0;
+        if (split == SPLIT_QWEN) {
+            b = k;
+            while (b < len && (A[s[b]] & A_LET)) ++b;
+            return b < len && (A[s[b]] & A_HI) ? 0 : b;
+        }
 #ifdef __AVX2__
         if (k + 32 <= len) {
             __m256i x = _mm256_loadu_si256((const __m256i*)(s + k));
@@ -665,12 +714,12 @@ static inline size_t fast_match(const uint8_t* s, size_t len, size_t i, int o200
             while (b < len && (A[s[b]] & A_LO)) ++b;
         }
         if (b < len && (A[s[b]] & A_HI)) return 0;
-        if (!o200k) return b;
+        if (split != SPLIT_O200K) return b;
         long x = ascii_contraction(s, len, b);
         return x < 0 ? 0 : b + (size_t)x;
     }
     if (c & A_DIG) {
-        if (!o200k) return i + 1;
+        if (split != SPLIT_O200K) return i + 1;
         size_t j = i + 1;
         while (j < i + 3 && j < len && (A[s[j]] & A_DIG)) ++j;
         return j < i + 3 && j < len && (A[s[j]] & A_HI) ? 0 : j;
@@ -680,7 +729,7 @@ static inline size_t fast_match(const uint8_t* s, size_t len, size_t i, int o200
         while (b < len && (A[s[b]] & A_PUNCT)) ++b;
         if (b < len && (A[s[b]] & A_HI)) return 0;
         if (b > s0) {
-            while (b < len && ((A[s[b]] & A_CRLF) || s[b] == '/')) ++b;
+            while (b < len && ((A[s[b]] & A_CRLF) || (s[b] == '/' && split != SPLIT_QWEN))) ++b;
             return b;
         }
     }
@@ -695,11 +744,111 @@ static inline size_t fast_match(const uint8_t* s, size_t len, size_t i, int o200
 
 static void encode_segment(Worker* w, const uint8_t* s, size_t len) {
     for (size_t i = 0; i < len;) {
-        size_t j = fast_match(s, len, i, w->t->o200k);
+        size_t j = fast_match(s, len, i, w->t->split);
         if (!j) j = slow_match(w, s, len, i);
         encode_piece(w, s + i, j - i, len - i);
         i = j;
     }
+}
+
+// ---------------------------------------------------------------- NFC
+static inline uint32_t utf8_at(const uint8_t* s, size_t len, size_t i, size_t* l) {
+    uint32_t c = s[i];
+    size_t m = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    if (i + m > len) m = 1;
+    if (m == 2) c = (c & 31) << 6 | (s[i + 1] & 63);
+    else if (m == 3) c = (c & 15) << 12 | (s[i + 1] & 63) << 6 | (s[i + 2] & 63);
+    else if (m == 4) c = (c & 7) << 18 | (s[i + 1] & 63) << 12 | (s[i + 2] & 63) << 6 | (s[i + 3] & 63);
+    *l = m;
+    return c;
+}
+
+// NFC's quick check: 1 when s[0, len) is NFC as it is, 0 when it may not be.
+static int nfc_quick_yes(const uint8_t* s, size_t len) {
+    size_t i = 0; uint8_t last = 0;
+    while (i < len) {
+        if (i + 8 <= len) {
+            uint64_t x; memcpy(&x, s + i, 8);
+            if (!(x & 0x8080808080808080ull)) { i += 8; last = 0; continue; }
+        }
+        if (s[i] < 0x80) { ++i; last = 0; continue; }
+        size_t l; uint32_t cp = utf8_at(s, len, i, &l);
+        if (unsafe_of(cp)) return 0;
+        uint8_t c = ccc_of(cp);
+        if (c && last > c) return 0;
+        last = c; i += l;
+    }
+    return 1;
+}
+
+#define S_BASE 0xAC00
+#define L_BASE 0x1100
+#define V_BASE 0x1161
+#define T_BASE 0x11A7
+static void push_cp(Worker* w, size_t* n, uint32_t c) {
+    if (*n == w->cps_cap) { w->cps_cap = w->cps_cap * 2 + 256; w->cps = realloc(w->cps, w->cps_cap * 4); }
+    w->cps[(*n)++] = c;
+}
+static void decompose(Worker* w, size_t* n, uint32_t c) {
+    if (c >= S_BASE && c < S_BASE + 11172) {
+        uint32_t k = c - S_BASE;
+        push_cp(w, n, L_BASE + k / 588); push_cp(w, n, V_BASE + k % 588 / 28);
+        if (k % 28) push_cp(w, n, T_BASE + k % 28);
+        return;
+    }
+    int lo = 0, hi = UNICODE_DECOMPOSITIONS_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        const uint32_t* d = UNICODE_DECOMPOSITIONS[mid];
+        if (d[0] == c) { for (uint32_t j = 0; j < d[2]; ++j) push_cp(w, n, UNICODE_DECOMPOSITION_POOL[d[1] + j]); return; }
+        if (d[0] < c) lo = mid + 1; else hi = mid - 1;
+    }
+    push_cp(w, n, c);
+}
+static int64_t compose(uint32_t a, uint32_t b) {
+    if (a >= L_BASE && a < L_BASE + 19 && b >= V_BASE && b < V_BASE + 21) return S_BASE + ((a - L_BASE) * 21 + b - V_BASE) * 28;
+    if (a >= S_BASE && a < S_BASE + 11172 && (a - S_BASE) % 28 == 0 && b > T_BASE && b < T_BASE + 28) return a + b - T_BASE;
+    int lo = 0, hi = UNICODE_COMPOSITIONS_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        const uint32_t* p = UNICODE_COMPOSITIONS[mid];
+        if (p[0] == a && p[1] == b) return p[2];
+        if (p[0] < a || (p[0] == a && p[1] < b)) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+
+// s[0, len) in NFC into w->norm: canonical decomposition, canonical order, then composition (UAX #15).
+static void nfc(Worker* w, const uint8_t* s, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0, l; i < len; i += l) decompose(w, &n, utf8_at(s, len, i, &l));
+    uint32_t* c = w->cps;
+    for (size_t i = 1; i < n; ++i) {  // a stable insertion sort of each run of nonzero classes
+        uint8_t k = ccc_of(c[i]);
+        if (!k) continue;
+        for (size_t j = i; j > 0 && ccc_of(c[j - 1]) > k; --j) { uint32_t t = c[j]; c[j] = c[j - 1]; c[j - 1] = t; }
+    }
+    size_t out = 0;
+    if (n) {
+        size_t starter = 0; int last = ccc_of(c[0]) ? 256 : 0;
+        out = 1;
+        for (size_t i = 1; i < n; ++i) {
+            int k = ccc_of(c[i]);
+            int64_t m = compose(c[starter], c[i]);
+            if (m >= 0 && (last < k || last == 0)) { c[starter] = (uint32_t)m; continue; }
+            if (!k) starter = out;
+            last = k;
+            c[out++] = c[i];
+        }
+    }
+    w->norm.n = 0;
+    for (size_t i = 0; i < out; ++i) put_utf8(&w->norm, c[i]);
+}
+
+// A segment between added tokens: normalized first when the tokenizer has NFC and the text may not be NFC already.
+static void encode_text(Worker* w, const uint8_t* s, size_t len) {
+    if (w->t->nfc && len && !nfc_quick_yes(s, len)) { nfc(w, s, len); s = w->norm.p; len = w->norm.n; }
+    encode_segment(w, s, len);
 }
 
 // The longest added token at s[q], or -1; its length in *l.
@@ -729,7 +878,7 @@ static void encode_doc(Worker* w, const uint8_t* s, size_t len) {
             size_t q = (size_t)(p - s), from = q + 1;
             int32_t id = special_at(t, s, len, q, &l);
             if (id >= 0) {
-                encode_segment(w, s + pos, q - pos);
+                encode_text(w, s + pos, q - pos);
                 ipush(w->out, id);
                 pos = from = q + l;
             }
@@ -741,13 +890,13 @@ static void encode_doc(Worker* w, const uint8_t* s, size_t len) {
             if (!t->sp_first[s[q]]) continue;
             int32_t id = special_at(t, s, len, q, &l);
             if (id >= 0) {
-                encode_segment(w, s + pos, q - pos);
+                encode_text(w, s + pos, q - pos);
                 ipush(w->out, id);
                 pos = q + l; q = pos - 1;
             }
         }
     }
-    encode_segment(w, s + pos, len - pos);
+    encode_text(w, s + pos, len - pos);
 }
 
 // ---------------------------------------------------------------- batch API
