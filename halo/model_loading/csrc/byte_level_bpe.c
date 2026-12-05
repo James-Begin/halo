@@ -230,21 +230,24 @@ static void put_utf8(Buf* o, uint32_t c) {
     else if (c < 0x10000) { bchar(o, 0xE0 | c >> 12); bchar(o, 0x80 | (c >> 6 & 63)); bchar(o, 0x80 | (c & 63)); }
     else { bchar(o, 0xF0 | c >> 18); bchar(o, 0x80 | (c >> 12 & 63)); bchar(o, 0x80 | (c >> 6 & 63)); bchar(o, 0x80 | (c & 63)); }
 }
-// The JSON string at *pp (on its opening quote) into out, leaving *pp past the closing quote.
-static void parse_string(const char** pp, Buf* out) {
+// The JSON string at *pp (on its opening quote) into out, leaving *pp past the closing quote; 0 when the payload's
+// terminating NUL comes first (a parse that started inside a string).
+static int parse_string(const char** pp, Buf* out) {
     const char* p = *pp + 1; out->n = 0;
     for (;;) {
         const char* s = p;
-        while (*p != '"' && *p != '\\') ++p;
+        while (*p != '"' && *p != '\\' && *p) ++p;
         bput(out, s, p - s);
-        if (*p == '"') { *pp = p + 1; return; }
+        if (*p == '"') { *pp = p + 1; return 1; }
+        if (!*p || !p[1]) return 0;
         ++p; char e = *p++;
         switch (e) {
             case 'n': bchar(out, '\n'); break; case 't': bchar(out, '\t'); break; case 'r': bchar(out, '\r'); break;
             case 'b': bchar(out, '\b'); break; case 'f': bchar(out, '\f'); break;
             case 'u': {
+                if (!p[0] || !p[1] || !p[2] || !p[3]) return 0;
                 uint32_t c = hex4(p); p += 4;
-                if (c >= 0xD800 && c < 0xDC00 && p[0] == '\\' && p[1] == 'u') { c = 0x10000 + ((c - 0xD800) << 10) + (hex4(p + 2) - 0xDC00); p += 6; }
+                if (c >= 0xD800 && c < 0xDC00 && p[0] == '\\' && p[1] == 'u' && p[2] && p[3] && p[4] && p[5]) { c = 0x10000 + ((c - 0xD800) << 10) + (hex4(p + 2) - 0xDC00); p += 6; }
                 put_utf8(out, c); break;
             }
             default: bchar(out, (uint8_t)e);
@@ -269,12 +272,139 @@ static int to_raw(const Buf* key, Buf* raw) {
     return 1;
 }
 
+// One chunk of the merges array: the entries that start before stop (the array's end when stop is 0), with their JSON
+// spans from the array's '[' and their ids, result -1 when unresolved.
+#define MAX_LOAD_THREADS 16
+typedef struct {
+    const Tok* t; const char *merges, *begin, *stop, *next;
+    size_t n, cap; int64_t* spans; int32_t *left, *right, *result;
+    int bad;  // malformed, as a chunk that starts inside a string reads
+} MergeChunk;
+
+static int expect(const char** p, char c) {
+    skip_space(p);
+    if (**p != c) return 0;
+    ++*p; skip_space(p);
+    return 1;
+}
+
+static void* parse_merges(void* arg) {
+    MergeChunk* c = (MergeChunk*)arg; const Tok* t = c->t;
+    Buf a = {0}, b = {0}, ra = {0}, rb = {0}, ab = {0};
+    const char* p = c->begin;
+    while ((!c->stop || p < c->stop) && (*p == '[' || *p == '"')) {
+        if (c->n == c->cap) {
+            c->cap = c->cap * 2 + 4096;
+            c->spans = realloc(c->spans, c->cap * 16); c->left = realloc(c->left, c->cap * 4);
+            c->right = realloc(c->right, c->cap * 4); c->result = realloc(c->result, c->cap * 4);
+        }
+        size_t i = c->n++;
+        c->spans[2 * i] = p - c->merges; c->result[i] = -1;
+        int pair;
+        if (*p == '[') {
+            ++p; skip_space(&p);
+            if (!(*p == '"' && parse_string(&p, &a) && expect(&p, ',') && *p == '"' && parse_string(&p, &b) && expect(&p, ']'))) {
+                c->bad = 1; break;
+            }
+            pair = 1;
+        } else {
+            if (!parse_string(&p, &ab)) { c->bad = 1; break; }
+            uint8_t* sp = memchr(ab.p, ' ', ab.n);
+            if ((pair = sp != 0)) { a.n = 0; bput(&a, ab.p, sp - ab.p); b.n = 0; bput(&b, sp + 1, ab.n - (sp - ab.p) - 1); }
+        }
+        c->spans[2 * i + 1] = p - c->merges;
+        skip_space(&p); if (*p == ',') { ++p; skip_space(&p); }
+        if (!pair) continue;
+        int ok = t->split == SPLIT_NONE ? (ra.n = 0, bput(&ra, a.p, a.n), rb.n = 0, bput(&rb, b.p, b.n), 1)
+                                        : to_raw(&a, &ra) && to_raw(&b, &rb);
+        int32_t ia = ok ? table_find(&t->vocab, ra.p, ra.n) : -1, ib = ok ? table_find(&t->vocab, rb.p, rb.n) : -1;
+        ab.n = 0; bput(&ab, ra.p, ra.n); bput(&ab, rb.p, rb.n);
+        int32_t im = ok ? table_find(&t->vocab, ab.p, ab.n) : -1;
+        if (ia >= 0 && ib >= 0 && im >= 0) { c->left[i] = ia; c->right[i] = ib; c->result[i] = im; }
+    }
+    c->next = p;
+    free(a.p); free(b.p); free(ra.p); free(rb.p); free(ab.p);
+    return 0;
+}
+
+// The start of the first entry after the closing ']' (or '"') of one at or past p, or 0; a guess, since the bytes
+// could sit inside a string: parse_merges proves it.
+static const char* guess_entry(const char* p, const char* end, char open) {
+    char close = open == '[' ? ']' : '"';
+    while (p < end && (p = memchr(p, close, (size_t)(end - p)))) {
+        const char* q = p + 1;
+        if (expect(&q, ',') && *q == open) return q;
+        ++p;
+    }
+    return 0;
+}
+
+// The merges array (on its '[') parsed in up to `threads` chunks that start at guessed entries; each chunk must end
+// where the next one starts, or the whole array is parsed again on one thread. Merges insert in rank order, so the
+// lowest rank of a pair wins.
+static void load_merges(Tok* t, const char* merges, size_t vocab_count, int threads) {
+    const char* first = merges + 1;
+    skip_space(&first);
+    const char* starts[MAX_LOAD_THREADS + 1];
+    int n = 1;
+    starts[0] = first;
+    if (threads > MAX_LOAD_THREADS) threads = MAX_LOAD_THREADS;
+    if (threads > 1 && (*first == '[' || *first == '"')) {
+        size_t len = strlen(first);
+        for (int k = 1; k < threads; ++k) {
+            const char* q = guess_entry(first + len * k / threads, first + len, *first);
+            if (q && q > starts[n - 1]) starts[n++] = q;
+        }
+    }
+    MergeChunk c[MAX_LOAD_THREADS];
+    pthread_t tid[MAX_LOAD_THREADS];
+    memset(c, 0, sizeof(c));
+    for (int i = 0; i < n; ++i) {
+        c[i].t = t; c[i].merges = merges; c[i].begin = starts[i]; c[i].stop = i + 1 < n ? starts[i + 1] : 0;
+    }
+    for (int i = 1; i < n; ++i) pthread_create(&tid[i], 0, parse_merges, &c[i]);
+    parse_merges(&c[0]);
+    for (int i = 1; i < n; ++i) pthread_join(tid[i], 0);
+    int ok = 1;
+    for (int i = 0; i < n; ++i) ok &= !c[i].bad && (i + 1 == n || c[i].next == starts[i + 1]);
+    if (!ok) {
+        for (int i = 1; i < n; ++i) { free(c[i].spans); free(c[i].left); free(c[i].right); free(c[i].result); }
+        MergeChunk whole = {.t = t, .merges = merges, .begin = first, .spans = c[0].spans, .left = c[0].left,
+                            .right = c[0].right, .result = c[0].result, .cap = c[0].cap};
+        c[0] = whole; n = 1;
+        parse_merges(&c[0]);
+        t->n_unresolved += c[0].bad;
+    }
+    size_t total = 0;
+    for (int i = 0; i < n; ++i) total += c[i].n;
+    size_t merge_cap = 16; while (merge_cap < vocab_count * 4) merge_cap <<= 1;
+    t->merges = calloc(merge_cap, sizeof(MergeSlot)); t->merge_mask = merge_cap - 1;
+    t->merge_spans = malloc(total * 16 + 16); t->merge_result = malloc(total * 4 + 4);
+    uint32_t rank = 0;
+    for (int i = 0; i < n; ++i) {
+        memcpy(t->merge_spans + 2 * rank, c[i].spans, c[i].n * 16);
+        memcpy(t->merge_result + rank, c[i].result, c[i].n * 4);
+        for (size_t e = 0; e < c[i].n; ++e, ++rank) {
+            int32_t im = c[i].result[e];
+            if (im < 0) { ++t->n_unresolved; continue; }
+            uint64_t k = ((uint64_t)(c[i].left[e] + 1) << 32) | (uint32_t)(c[i].right[e] + 1);
+            for (size_t j = mix(k) & t->merge_mask;; j = (j + 1) & t->merge_mask) {
+                if (!t->merges[j].key) { t->merges[j].key = k; t->merges[j].val = ((uint64_t)rank << 32) | (uint32_t)im; break; }
+                if (t->merges[j].key == k) break;  // the lowest rank wins
+            }
+        }
+        free(c[i].spans); free(c[i].left); free(c[i].right); free(c[i].result);
+    }
+    t->n_merges = rank;
+    t->merges_close = c[n - 1].next - merges;
+}
+
 // ---------------------------------------------------------------- load
 // vocab: the model's "vocab" object (on its '{'); merges: its "merges" array (on its '['). Added tokens come as
 // raw bytes back to back (special_offsets has special_count + 1 entries). The caller checks bpe_stat before use.
 void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int split, int nfc,
                const uint8_t* special_data, const int64_t* special_offsets, const int32_t* special_ids,
-               int special_count) {
+               int special_count, int threads) {
     pthread_once(&g_once, init_tables);
     Tok* t = (Tok*)calloc(1, sizeof(Tok));
     pthread_mutex_init(&t->lock, 0);
@@ -351,53 +481,8 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
                 }
         }
     if (split == SPLIT_NONE) t->n_spm_unsafe += table_find(&t->vocab, (const uint8_t*)"\xE2\x96\x81", 3) < 0;
-    p = merges + 1;
-    skip_space(&p);
-    size_t merge_cap = 16; while (merge_cap < count * 4) merge_cap <<= 1;
-    t->merges = calloc(merge_cap, sizeof(MergeSlot)); t->merge_mask = merge_cap - 1;
-    Buf a = {0}, b = {0}, ra = {0}, rb = {0}, ab = {0};
-    uint32_t rank = 0;
-    size_t span_cap = 0;
-    while (*p == '[' || *p == '"') {
-        if (rank == span_cap) {
-            span_cap = span_cap * 2 + 4096;
-            t->merge_spans = realloc(t->merge_spans, span_cap * 16); t->merge_result = realloc(t->merge_result, span_cap * 4);
-        }
-        t->merge_spans[2 * rank] = p - merges;
-        t->merge_result[rank] = -1;
-        if (*p == '[') {
-            ++p; skip_space(&p); parse_string(&p, &a); skip_space(&p); ++p; skip_space(&p); parse_string(&p, &b); skip_space(&p); ++p;
-        } else {
-            parse_string(&p, &ab);
-            uint8_t* sp = memchr(ab.p, ' ', ab.n);
-            if (!sp) {
-                ++t->n_unresolved; t->merge_spans[2 * rank + 1] = p - merges; ++rank;
-                skip_space(&p); if (*p == ',') { ++p; skip_space(&p); }
-                continue;
-            }
-            a.n = 0; bput(&a, ab.p, sp - ab.p); b.n = 0; bput(&b, sp + 1, ab.n - (sp - ab.p) - 1);
-        }
-        t->merge_spans[2 * rank + 1] = p - merges;
-        int ok = split == SPLIT_NONE ? (ra.n = 0, bput(&ra, a.p, a.n), rb.n = 0, bput(&rb, b.p, b.n), 1)
-                                     : to_raw(&a, &ra) && to_raw(&b, &rb);
-        int32_t ia = ok ? table_find(&t->vocab, ra.p, ra.n) : -1, ib = ok ? table_find(&t->vocab, rb.p, rb.n) : -1;
-        ab.n = 0; bput(&ab, ra.p, ra.n); bput(&ab, rb.p, rb.n);
-        int32_t im = ok ? table_find(&t->vocab, ab.p, ab.n) : -1;
-        if (ia < 0 || ib < 0 || im < 0) ++t->n_unresolved;
-        else {
-            t->merge_result[rank] = im;
-            uint64_t k = ((uint64_t)(ia + 1) << 32) | (uint32_t)(ib + 1);
-            for (size_t i = mix(k) & t->merge_mask;; i = (i + 1) & t->merge_mask) {
-                if (!t->merges[i].key) { t->merges[i].key = k; t->merges[i].val = ((uint64_t)rank << 32) | (uint32_t)im; break; }
-                if (t->merges[i].key == k) break;  // the lowest rank wins
-            }
-        }
-        ++rank;
-        skip_space(&p); if (*p == ',') { ++p; skip_space(&p); }
-    }
-    t->n_merges = rank;
-    t->merges_close = p - merges;
-    free(a.p); free(b.p); free(ra.p); free(rb.p); free(ab.p); free(key.p); free(raw.p);
+    load_merges(t, merges, count, threads);
+    free(key.p); free(raw.p);
     return t;
 }
 
