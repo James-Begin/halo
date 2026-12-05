@@ -22,10 +22,11 @@ encoder, plain C that `gcc` compiles in the background at import into a fresh te
 (`halo/model_loading/byte_level_bpe.py`, `csrc/byte_level_bpe.c`): it reads the vocabulary and merges in about 75 ms
 with the GIL released, where Gigatoken's loader holds the GIL for over 250 ms, and encodes on 16 threads. Meanwhile a
 child process builds the Hugging Face tokenizer to check the IDs before the bake is published
-(`halo/model_loading/tokenizer_file.py`); any other tokenizer, or a host without a C compiler, keeps Gigatoken. A best-fit-decreasing packer in TRL's order writes packed Arrow
-batches in source order (`halo/data/pipeline/document_packing.py`), and that file becomes the artifact without a
-second write. `HALO_RAW_TEXT_GIGATOKEN=1` selects Gigatoken for raw-text bakes. Packed rows and token IDs are the
-same as the base's.
+(`halo/model_loading/tokenizer_file.py`); any other tokenizer, or a host without a C compiler, keeps Gigatoken. A
+best-fit-decreasing packer in TRL's order, also in C where a compiler exists (`halo/data/pipeline/document_packing.py`,
+`csrc/document_packing.c`), writes packed Arrow batches in source order, and that file becomes the artifact without a
+second write. `HALO_RAW_TEXT_GIGATOKEN=1` selects this path for raw-text bakes. Packed rows and token IDs are the same
+as the base's.
 
 ## Result
 
@@ -33,7 +34,7 @@ Rows per second over the whole pinned FineWeb-Edu sample, Mistral Small 4's toke
 16 pinned CPUs on an AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only, 3 interleaved cold repeats per side after a
 discarded warm-up, no seed (deterministic):
 
-- whole sample: 3465.4 rows/s on the base, 148588.4 rows/s with the change, gain 42.8782. Every check passed
+- whole sample: 3395.0 rows/s on the base, 160513.6 rows/s with the change, gain 47.2793. Every check passed
   (inputs, batch_digests, cold_launches, whole_launch).
 
 ## How to reproduce

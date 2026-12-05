@@ -37,8 +37,8 @@ title: "Stream packed raw text from Parquet to Arrow"
 description: >-
   A packed raw-text bake of a local Parquet column streams it: independent page windows (or runs of row groups) decode
   in parallel, Halo's own C byte-level BPE (compiled at import) loads tokenizer.json in about 75 ms and encodes on 16
-  threads while the reference check runs in a child process, and a best-fit-decreasing packer writes packed Arrow batches in source order, reused
-  as the artifact. Rows and token IDs are unchanged.
+  threads while the reference check runs in a child process, and a best-fit-decreasing packer, in C too, writes packed
+  Arrow batches in source order, reused as the artifact. Rows and token IDs are unchanged.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -78,21 +78,21 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 3465.4
-  value: 148588.4
+  baseline: 3395.0
+  value: 160513.6
   conditions: 'reference row mistral-small-4-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
     map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 42.8782 (+4187.82%): the geometric mean of the speedups
+    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 47.2793 (+4627.93%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 43.2/15.7, 15.6. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 28.2/27.5. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.67/0.69 by process tree, 0.67/0.69
+    head''s warm-up launch: whole sample 43.5/15.4, 15.3. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 28.8/28.1. The head''s warm-up launch in the clock over its measured median: whole sample 0.99. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.63/0.65 by process tree, 0.63/0.65
     by cgroup.'
   points:
   - label: whole sample
-    baseline: 3465.4
-    value: 148588.4
+    baseline: 3395.0
+    value: 160513.6
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
