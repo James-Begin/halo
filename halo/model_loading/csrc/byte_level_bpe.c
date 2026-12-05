@@ -159,11 +159,27 @@ static inline int32_t table_find(const Table* t, const uint8_t* p, size_t n) {
             return s->id;
     }
 }
+// Zeroed memory for a large table, from its own mapping on 2 MB boundaries advised as huge pages: in 4 KB pages the
+// first touches of a fresh process fault thousands of times. huge_free takes the same size.
+static void* huge_zalloc(size_t bytes) {
+    size_t huge = 2u << 20, len = (bytes + 4095) & ~(size_t)4095;
+    uint8_t* map = mmap(0, len + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED) abort();
+    uint8_t* a = (uint8_t*)(((uintptr_t)map + huge - 1) & ~(uintptr_t)(huge - 1));
+    if (a > map) munmap(map, (size_t)(a - map));
+    if (map + huge > a) munmap(a + len, (size_t)(map + huge - a));
+#ifdef MADV_HUGEPAGE
+    madvise(a, len, MADV_HUGEPAGE);
+#endif
+    return a;
+}
+static void huge_free(void* p, size_t bytes) { if (p) munmap(p, (bytes + 4095) & ~(size_t)4095); }
+
 // Entries (id, offset, length) into t->arena; ids may repeat a key only once (the first wins).
 static void table_build(Table* t, uint32_t max_id, const uint32_t* ids, size_t count, const uint32_t* offs, const uint32_t* lens) {
     t->off = (uint32_t*)calloc(max_id + 1, 4); t->len = (uint32_t*)calloc(max_id + 1, 4);
     size_t cap = 16; while (cap < count * 2) cap <<= 1;
-    t->slots = (VSlot*)calloc(cap, sizeof(VSlot)); t->mask = cap - 1;
+    t->slots = (VSlot*)huge_zalloc(cap * sizeof(VSlot)); t->mask = cap - 1;
     for (size_t i = 0; i < count; ++i) {
         const uint8_t* k = t->arena.p + offs[i];
         if (table_find(t, k, lens[i]) >= 0) continue;
@@ -378,7 +394,7 @@ static void load_merges(Tok* t, const char* merges, size_t vocab_count, int thre
     size_t total = 0;
     for (int i = 0; i < n; ++i) total += c[i].n;
     size_t merge_cap = 16; while (merge_cap < vocab_count * 4) merge_cap <<= 1;
-    t->merges = calloc(merge_cap, sizeof(MergeSlot)); t->merge_mask = merge_cap - 1;
+    t->merges = huge_zalloc(merge_cap * sizeof(MergeSlot)); t->merge_mask = merge_cap - 1;
     t->merge_spans = malloc(total * 16 + 16); t->merge_result = malloc(total * 4 + 4);
     uint32_t rank = 0;
     for (int i = 0; i < n; ++i) {
@@ -454,7 +470,7 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
     t->n_vocab = (long)count;
     t->max_id = max_id;
     size_t short_cap = 16; while (short_cap < count * 2) short_cap <<= 1;
-    t->short_slots = (ShortSlot*)calloc(short_cap, sizeof(ShortSlot)); t->short_mask = short_cap - 1;
+    t->short_slots = (ShortSlot*)huge_zalloc(short_cap * sizeof(ShortSlot)); t->short_mask = short_cap - 1;
     for (size_t i = 0; i < count; ++i) {
         uint32_t m = lens[i];
         if (!m || m > 8) continue;
@@ -516,32 +532,22 @@ typedef struct {
     int32_t *ids, *nx, *pv; uint64_t* heap; size_t icap;
     PieceSlot* pieces;
     WordSlot* words; size_t words_used; Buf word_keys; I32 word_ids;
-    void* tables; size_t tables_len;  // one mapping holds pieces and words
     uint32_t* cps; size_t cps_cap; Buf norm;  // a segment's code points and NFC bytes
     I32* out;
 } Worker;
 
-// The two caches (8 MB) come zeroed from one anonymous mapping on 2 MB boundaries advised as huge pages: in 4 KB pages
-// their first touches fault thousands of times per thread, which made a call's first window twice as slow.
+// The two caches (8 MB) share one huge-page mapping: in 4 KB pages a call's first window ran twice as slow.
+#define WORKER_TABLES ((sizeof(PieceSlot) << PIECE_BITS) + (sizeof(WordSlot) << WORD_BITS))
 static Worker* worker_new(const Tok* t) {
     Worker* w = (Worker*)calloc(1, sizeof(Worker));
     w->t = t;
-    size_t huge = 2u << 20, pieces = sizeof(PieceSlot) << PIECE_BITS, words = sizeof(WordSlot) << WORD_BITS;
-    w->tables_len = pieces + words + huge;
-    uint8_t* map = mmap(0, w->tables_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (map == MAP_FAILED) abort();
-    w->tables = map;
-    uint8_t* a = (uint8_t*)(((uintptr_t)map + huge - 1) & ~(uintptr_t)(huge - 1));
-#ifdef MADV_HUGEPAGE
-    madvise(a, pieces + words, MADV_HUGEPAGE);
-#endif
-    w->pieces = (PieceSlot*)a;
-    w->words = (WordSlot*)(a + pieces);
+    w->pieces = (PieceSlot*)huge_zalloc(WORKER_TABLES);
+    w->words = (WordSlot*)((uint8_t*)w->pieces + (sizeof(PieceSlot) << PIECE_BITS));
     return w;
 }
 static void worker_free(Worker* w) {
     free(w->fl); free(w->off); free(w->ids); free(w->nx); free(w->pv); free(w->heap);
-    munmap(w->tables, w->tables_len); free(w->word_keys.p); free(w->word_ids.p); free(w->cps); free(w->norm.p); free(w);
+    huge_free(w->pieces, WORKER_TABLES); free(w->word_keys.p); free(w->word_ids.p); free(w->cps); free(w->norm.p); free(w);
 }
 
 static void heap_push(uint64_t* h, size_t* n, uint64_t x) {
@@ -1168,8 +1174,12 @@ void bpe_free(void* h) {
     Tok* t = (Tok*)h;
     for (int i = 0; i < 256; ++i) if (t->workers[i]) worker_free((Worker*)t->workers[i]);
     Table* tables[2] = {&t->vocab, &t->special};
-    for (int i = 0; i < 2; ++i) { free(tables[i]->arena.p); free(tables[i]->off); free(tables[i]->len); free(tables[i]->slots); }
-    free(t->short_slots); free(t->merges); free(t->merge_spans); free(t->merge_result); free(t->cross_ids); free(t->cross_at);
+    for (int i = 0; i < 2; ++i) {
+        free(tables[i]->arena.p); free(tables[i]->off); free(tables[i]->len);
+        huge_free(tables[i]->slots, (tables[i]->mask + 1) * sizeof(VSlot));
+    }
+    huge_free(t->short_slots, (t->short_mask + 1) * sizeof(ShortSlot)); huge_free(t->merges, (t->merge_mask + 1) * sizeof(MergeSlot));
+    free(t->merge_spans); free(t->merge_result); free(t->cross_ids); free(t->cross_at);
     pthread_mutex_destroy(&t->lock);
     free(t);
 }
