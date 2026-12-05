@@ -1,10 +1,19 @@
 """Read a tokenizer snapshot with the Hugging Face Tokenizers backend."""
 
 import json
+import os
 import sys
 
 from tokenizers import Tokenizer
 from tokenizers.models import BPE
+
+
+def _vocabulary_size(reference: Tokenizer) -> int:
+    """``reference.get_vocab_size()``, which copies the whole vocabulary to count the model's tokens and the added ones
+    together; an added token the model also holds counts once."""
+    model = reference.model
+    added = {token.content for token in reference.get_added_tokens_decoder().values()}
+    return reference.get_vocab_size(with_added_tokens=False) + sum(model.token_to_id(text) is None for text in added)
 
 
 def main() -> None:
@@ -30,11 +39,13 @@ def main() -> None:
     json.dump(
         {
             "eos_id": reference.token_to_id(eos) if eos is not None else None,
-            "vocabulary": reference.get_vocab_size(),
+            "vocabulary": _vocabulary_size(reference),
             "probes": [reference.encode(text, add_special_tokens=False).ids for text in probes],
         },
         sys.stdout,
     )
+    sys.stdout.flush()
+    os._exit(0)  # the parent waits for this exit: skip freeing the tokenizer and the interpreter's teardown
 
 
 if __name__ == "__main__":
