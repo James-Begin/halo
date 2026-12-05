@@ -1,5 +1,5 @@
 """Halo's byte-level BPE encoder (``csrc/byte_level_bpe.c``) for raw-text bakes of tokenizer.json files that split on
-the Tekken or the o200k regex. Under ``HALO_RAW_TEXT_GIGATOKEN`` the source compiles in the background from import
+the Tekken, the o200k or Qwen's regex, optionally after NFC. Under ``HALO_RAW_TEXT_GIGATOKEN`` the source compiles in the background from import
 (``LaunchLibrary``); the object it loads mirrors the Gigatoken calls ``encode_gigatoken_documents`` makes."""
 
 from __future__ import annotations
@@ -27,33 +27,31 @@ O200K_SPLIT = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
     r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+QWEN_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 _SOURCE = Path(__file__).with_name("csrc") / "byte_level_bpe.c"
 _MODEL_KEY = re.compile(rb'"model"\s*:\s*\{')
 _VOCAB_KEY = re.compile(rb'"vocab"\s*:\s*\{')
 _MERGES_KEY = re.compile(rb'"merges"\s*:\s*\[')
-# The pre-tokenizer of each split the encoder implements -> whether it is o200k's.
+# The pre-tokenizer of each split the encoder implements, without ByteLevel's trim_offsets (it moves offsets, never
+# IDs) -> the split's mode in the C source.
 _PRE_TOKENIZERS = {
     json.dumps(
         {
             "type": "Sequence",
             "pretokenizers": [
                 {"type": "Split", "pattern": {"Regex": split}, "behavior": "Isolated", "invert": False},
-                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
             ],
         },
         sort_keys=True,
-    ): o200k
-    for split, o200k in ((TEKKEN_SPLIT, False), (O200K_SPLIT, True))
+    ): mode
+    for mode, split in enumerate((TEKKEN_SPLIT, O200K_SPLIT, QWEN_SPLIT))
 }
-_MODEL_HEAD = {
-    "type": "BPE",
-    "dropout": None,
-    "unk_token": None,
-    "continuing_subword_prefix": None,
-    "end_of_word_suffix": None,
-    "fuse_unk": False,
-    "byte_fallback": False,
-}
+_NORMALIZERS = {None: 0, json.dumps({"type": "NFC"}): 1}
+_MODEL_HEAD = {"type": "BPE", "dropout": None, "unk_token": None, "fuse_unk": False, "byte_fallback": False}
+_EMPTY_AFFIXES = ("continuing_subword_prefix", "end_of_word_suffix")  # None or "": either adds nothing
 _ADDED_TOKEN_FLAGS = ("single_word", "lstrip", "rstrip", "normalized")
 
 
@@ -61,7 +59,7 @@ _POINTER = ctypes.c_void_p
 _SIGNATURES = {
     "bpe_load": (
         _POINTER,
-        [_POINTER, _POINTER, ctypes.c_int, ctypes.c_int, _POINTER, _POINTER, _POINTER, ctypes.c_int],
+        [_POINTER, _POINTER, ctypes.c_int, ctypes.c_int, ctypes.c_int, _POINTER, _POINTER, _POINTER, ctypes.c_int],
     ),
     "bpe_stat": (ctypes.c_long, [_POINTER, ctypes.c_int]),
     "bpe_merges_within": (ctypes.c_int64, [_POINTER, _POINTER, ctypes.c_int64, _POINTER, _POINTER]),
@@ -91,6 +89,12 @@ def _json_prefix(payload: bytes, start: int, end: int) -> dict | None:
     except ValueError:
         return None
     return value if isinstance(value, dict) else None
+
+
+def _without_trim_offsets(value: object) -> object:
+    if isinstance(value, dict):
+        return {key: _without_trim_offsets(item) for key, item in value.items() if key != "trim_offsets"}
+    return [_without_trim_offsets(item) for item in value] if isinstance(value, list) else value
 
 
 def _added_tokens(header: dict) -> list[tuple[bytes, int]] | None:
@@ -162,7 +166,7 @@ class ByteLevelBPE:
 
 def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
     """The tokenizer.json ``payload`` as a ``ByteLevelBPE``, or ``None`` when the encoder is off or does not cover the
-    file (another split regex, a normalizer, merges or added tokens it cannot reproduce)."""
+    file (another split regex or normalizer, merges or added tokens it cannot reproduce)."""
     library = _library.load() if _library is not None else None
     model = _MODEL_KEY.search(payload)
     if library is None or model is None:
@@ -175,13 +179,16 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
         return None
     added = _added_tokens(header)
     # The post-processor only adds special tokens, which raw-document encodes leave out.
-    o200k = _PRE_TOKENIZERS.get(json.dumps(header.get("pre_tokenizer"), sort_keys=True))
+    split = _PRE_TOKENIZERS.get(json.dumps(_without_trim_offsets(header.get("pre_tokenizer")), sort_keys=True))
+    normalizer = header.get("normalizer")
+    nfc = _NORMALIZERS.get(normalizer if normalizer is None else json.dumps(normalizer, sort_keys=True))
     if (
         added is None
-        or o200k is None
-        or header.get("normalizer") is not None
+        or split is None
+        or nfc is None
         or {key: head.get(key) for key in _MODEL_HEAD} != _MODEL_HEAD
-        or head.keys() - {*_MODEL_HEAD, "ignore_merges"}
+        or any(head.get(key) for key in _EMPTY_AFFIXES)
+        or head.keys() - {*_MODEL_HEAD, *_EMPTY_AFFIXES, "ignore_merges"}
     ):
         return None
     special_data = np.frombuffer(b"".join(content for content, _ in added) or b"\0", dtype=np.uint8)
@@ -192,7 +199,8 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
         base + vocab.end() - 1,
         base + merges.end() - 1,
         int(bool(head.get("ignore_merges"))),
-        int(o200k),
+        split,
+        nfc,
         special_data.ctypes.data,
         special_offsets.ctypes.data,
         special_ids.ctypes.data,

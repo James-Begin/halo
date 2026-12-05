@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Halo's C byte-level BPE against Hugging Face Tokenizers: small Tekken- and o200k-split BPEs trained here, adversarial
-and random strings through every encode path, the files it must refuse, and the generated Unicode table."""
+"""Halo's C byte-level BPE against Hugging Face Tokenizers: small Tekken-, o200k- and Qwen-split BPEs (Qwen's with NFC)
+trained here, adversarial and random strings through every encode path, the files it must refuse, and the generated
+Unicode tables."""
 
 import json
 import random
@@ -11,7 +12,17 @@ import unicodedata
 import awkward as ak
 import pyarrow as pa
 import pytest
-from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers, processors, trainers
+from tokenizers import (
+    AddedToken,
+    Regex,
+    Tokenizer,
+    decoders,
+    models,
+    normalizers,
+    pre_tokenizers,
+    processors,
+    trainers,
+)
 
 from halo.model_loading import byte_level_bpe as bpe
 
@@ -44,6 +55,8 @@ PROBES = [
     "ABCdef ABC abc aBC",
     "1234567890",
     "1 12 123 1234 12345 1234567 12٣4 ١٢٣٤٥ 12\u0301",
+    "e\u0301 a\u0323\u0301 a\u0301\u0323 \u212b \u2126 \u0958 \ufb01 \u1100\u1161\u11a8 \uac00\u11a8 \u0344 x\u0300\u0315\u0300",
+    "\u0301\u0301 \u1e0b\u0323 \u00c5\u0301 \u0fb3\u0f80 \U0001d15e \u2adc \u0f73 \uff76\uff9e",
     "\U0001d400\U0001d41a \U00010400\U00010428",
     "\U0002ebf0\U0002ebf0 \U00031350z",
     "😀😀 a",
@@ -55,7 +68,7 @@ PROBES = [
     "x" * 5000 + "!",
     "\n" * 40 + " " * 40 + "y",
 ]
-POOL = "aZ09 \t\n\r/.-_'\"<>[]sSINTéÉ́̀东 　\U0001f600ǅ٣ \x85ſrRvVlLdDmMtTeE"
+POOL = "aZ09 \t\n\r/.-_'\"<>[]sSINTéÉ́̀东 　\U0001f600ǅ٣ \x85ſrRvVlLdDmMtTeE\u0301\u0323\u1100\u1161\u11a8Å"
 
 
 def _train(ignore_merges: bool, split: str = bpe.TEKKEN_SPLIT) -> Tokenizer:
@@ -73,6 +86,8 @@ def _train(ignore_merges: bool, split: str = bpe.TEKKEN_SPLIT) -> Tokenizer:
     tokenizer.train_from_iterator(CORPUS * 20, trainer)
     tokenizer.add_special_tokens(SPECIALS)
     tokenizer.add_tokens([AddedToken("zz", normalized=False)])
+    if split == bpe.QWEN_SPLIT:
+        tokenizer.normalizer = normalizers.NFC()
     if split == bpe.O200K_SPLIT:  # as Muse Glimmer's file has it; raw-document encodes leave it out
         tokenizer.post_processor = processors.TemplateProcessing(
             single="<s> $A", special_tokens=[("<s>", tokenizer.token_to_id("<s>"))]
@@ -97,7 +112,7 @@ def _random_texts(count: int) -> list[str]:
     return ["".join(rng.choice(POOL) for _ in range(rng.randint(0, 60))) for _ in range(count)]
 
 
-@pytest.mark.parametrize("split", [bpe.TEKKEN_SPLIT, bpe.O200K_SPLIT], ids=["tekken", "o200k"])
+@pytest.mark.parametrize("split", [bpe.TEKKEN_SPLIT, bpe.O200K_SPLIT, bpe.QWEN_SPLIT], ids=["tekken", "o200k", "qwen"])
 @pytest.mark.parametrize("ignore_merges", [True, False])
 def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges, split):
     reference = _train(ignore_merges, split)
@@ -116,7 +131,7 @@ def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges, split):
     assert rows.to_list() == expected[7:507]
 
 
-@pytest.mark.parametrize("split", [bpe.TEKKEN_SPLIT, bpe.O200K_SPLIT], ids=["tekken", "o200k"])
+@pytest.mark.parametrize("split", [bpe.TEKKEN_SPLIT, bpe.O200K_SPLIT, bpe.QWEN_SPLIT], ids=["tekken", "o200k", "qwen"])
 def test_reference_payload_encodes_its_texts_as_the_whole_file_does(compiled, split):
     reference = _train(True, split)
     payload = json.dumps(json.loads(reference.to_str()), indent=1).encode()  # entries on their own lines too
@@ -143,7 +158,7 @@ def _pattern(document):
 
 
 def _normalizer(document):
-    document["normalizer"] = {"type": "NFC"}
+    document["normalizer"] = {"type": "NFKC"}
 
 
 def _stripped_special(document):
