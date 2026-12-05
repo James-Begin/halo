@@ -196,6 +196,9 @@ static void table_build(Table* t, uint32_t max_id, const uint32_t* ids, size_t c
 }
 
 typedef struct { uint64_t key; uint32_t len; int32_t id; } ShortSlot;  // vocab entries of up to 8 bytes
+#define PIECE_BITS 18  // pieces of up to 16 bytes with up to 3 ids, direct-mapped, one cache for all threads
+// seq is odd while a thread writes the slot; a reader keeps what it read only if seq was even and unchanged around it.
+typedef struct { uint64_t k0, k1; uint16_t seq; uint8_t len, n; int32_t tok[3]; } PieceSlot;
 typedef struct { uint64_t key, val; } MergeSlot;  // (left + 1) << 32 | (right + 1) -> rank << 32 | merged id
 
 typedef struct {
@@ -218,6 +221,7 @@ typedef struct {
     // Entries spanning a char boundary next to an ASCII non-letter, by the byte pair there; used when no merge builds
     // a byte fallback name.
     uint32_t *pair_start, *pair_ids, *pair_at; int fine_split;
+    PieceSlot* pieces;   // shared by the threads of every call: per-thread copies would crowd each other out of L3
     void* workers[256];  // per-thread caches, kept across calls
     pthread_mutex_t lock;
 } Tok;
@@ -560,9 +564,7 @@ static inline void ipush(I32* v, int32_t x) {
     v->p[v->n++] = x;
 }
 
-#define PIECE_BITS 16  // pieces of up to 16 bytes with up to 3 ids, direct-mapped
-#define WORD_BITS 18   // longer results, open addressing over arenas
-typedef struct { uint64_t k0, k1; uint8_t len, n, pad[2]; int32_t tok[3]; } PieceSlot;
+#define WORD_BITS 18  // longer results, open addressing over arenas
 typedef struct { uint64_t h; uint32_t koff, klen, ioff, ilen; } WordSlot;
 
 typedef struct {
@@ -573,20 +575,22 @@ typedef struct {
     WordSlot* words; size_t words_used; Buf word_keys; I32 word_ids;
     uint32_t* cps; size_t cps_cap; Buf norm;  // a segment's code points and NFC bytes
     I32* out;
+    uint32_t me, threads;  // this thread's index in the current call, and the call's thread count
 } Worker;
 
-// The two caches (8 MB) share one huge-page mapping: in 4 KB pages a call's first window ran twice as slow.
-#define WORKER_TABLES ((sizeof(PieceSlot) << PIECE_BITS) + (sizeof(WordSlot) << WORD_BITS))
+// The caches sit in huge pages: in 4 KB pages a call's first window ran twice as slow.
+#define WORKER_TABLES (sizeof(WordSlot) << WORD_BITS)
+#define PIECE_TABLE (sizeof(PieceSlot) << PIECE_BITS)
 static Worker* worker_new(const Tok* t) {
     Worker* w = (Worker*)calloc(1, sizeof(Worker));
     w->t = t;
-    w->pieces = (PieceSlot*)huge_zalloc(WORKER_TABLES);
-    w->words = (WordSlot*)((uint8_t*)w->pieces + (sizeof(PieceSlot) << PIECE_BITS));
+    w->pieces = t->pieces;
+    w->words = (WordSlot*)huge_zalloc(WORKER_TABLES);
     return w;
 }
 static void worker_free(Worker* w) {
     free(w->fl); free(w->off); free(w->ids); free(w->nx); free(w->pv); free(w->heap);
-    huge_free(w->pieces, WORKER_TABLES); free(w->word_keys.p); free(w->word_ids.p); free(w->cps); free(w->norm.p); free(w);
+    huge_free(w->words, WORKER_TABLES); free(w->word_keys.p); free(w->word_ids.p); free(w->cps); free(w->norm.p); free(w);
 }
 
 static void heap_push(uint64_t* h, size_t* n, uint64_t x) {
@@ -706,15 +710,27 @@ static inline void encode_piece(Worker* w, const uint8_t* s, size_t m, size_t av
     else { k0 = pack8(s, 8, avail); k1 = pack8(s + 8, m - 8, avail - 8); }
     PieceSlot* u = &w->pieces[((k0 ^ (k1 * 0xff51afd7ed558ccdull) ^ m) * 0x9E3779B97F4A7C15ull) >> (64 - PIECE_BITS)];
     I32* o = w->out;
-    if (u->len == m && u->k0 == k0 && u->k1 == k1) {
+    uint16_t seq = __atomic_load_n(&u->seq, __ATOMIC_ACQUIRE);
+    if (!(seq & 1) && __atomic_load_n(&u->len, __ATOMIC_RELAXED) == m && __atomic_load_n(&u->k0, __ATOMIC_RELAXED) == k0 &&
+        __atomic_load_n(&u->k1, __ATOMIC_RELAXED) == k1) {
         if (o->n + 3 > o->cap) { o->cap = o->cap * 2 + 256; o->p = (int32_t*)realloc(o->p, o->cap * 4); }
-        memcpy(o->p + o->n, u->tok, 12); o->n += u->n;
-        return;
+        uint8_t n = __atomic_load_n(&u->n, __ATOMIC_RELAXED);
+        for (int i = 0; i < 3; ++i) o->p[o->n + i] = __atomic_load_n(&u->tok[i], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&u->seq, __ATOMIC_RELAXED) == seq) { o->n += n; return; }
     }
     size_t start = o->n;
     encode_piece_uncached(w, s, m, avail);
     size_t n = w->out->n - start;
-    if (n <= 3) { u->k0 = k0; u->k1 = k1; u->len = (uint8_t)m; u->n = (uint8_t)n; memcpy(u->tok, w->out->p + start, n * 4); }
+    // Each slot has one writer per call, so a write needs no lock: other threads' pieces wait in their word caches.
+    if (n <= 3 && (size_t)(u - w->pieces) % w->threads == w->me) {
+        __atomic_store_n(&u->seq, (uint16_t)(seq + 1), __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&u->k0, k0, __ATOMIC_RELAXED); __atomic_store_n(&u->k1, k1, __ATOMIC_RELAXED);
+        __atomic_store_n(&u->len, (uint8_t)m, __ATOMIC_RELAXED); __atomic_store_n(&u->n, (uint8_t)n, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < 3; ++i) __atomic_store_n(&u->tok[i], i < n ? o->p[start + i] : 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&u->seq, (uint16_t)(seq + 2), __ATOMIC_RELEASE);
+    }
 }
 
 // ---------------------------------------------------------------- the split regexes
@@ -1139,7 +1155,7 @@ static void encode_doc(Worker* w, const uint8_t* s, size_t len) {
 #define CHUNK 32  // documents a thread takes at a time; smaller leaves threads idle at a call's end for less long
 typedef struct {
     Tok* t; const uint8_t* data; const int64_t* offs; int64_t n_docs;
-    int64_t* counts; I32* chunks; int64_t n_chunks; int64_t next; int wid;
+    int64_t* counts; I32* chunks; int64_t n_chunks; int64_t next; int wid, threads;
 } Job;
 
 static void* run_worker(void* arg) {
@@ -1147,6 +1163,7 @@ static void* run_worker(void* arg) {
     int me = __atomic_fetch_add(&j->wid, 1, __ATOMIC_RELAXED);
     Worker* w = (Worker*)j->t->workers[me];
     if (!w) j->t->workers[me] = w = worker_new(j->t);
+    w->me = (uint32_t)me; w->threads = (uint32_t)j->threads;
     for (;;) {
         int64_t c = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
         if (c >= j->n_chunks) break;
@@ -1175,8 +1192,10 @@ void* bpe_encode(void* h, const uint8_t* data, const int64_t* offs, int64_t n_do
     if (threads > 256) threads = 256;
     if (threads > j->n_chunks) threads = (int)j->n_chunks;
     if (threads < 1) threads = 1;
+    j->threads = threads;
     pthread_t tid[256];
     pthread_mutex_lock(&t->lock);
+    if (!t->pieces) t->pieces = (PieceSlot*)huge_zalloc(PIECE_TABLE);
     for (int i = 1; i < threads; ++i) pthread_create(&tid[i], 0, run_worker, j);
     run_worker(j);
     for (int i = 1; i < threads; ++i) pthread_join(tid[i], 0);
@@ -1227,6 +1246,7 @@ void bpe_result_free(void* r) {
 void bpe_free(void* h) {
     Tok* t = (Tok*)h;
     for (int i = 0; i < 256; ++i) if (t->workers[i]) worker_free((Worker*)t->workers[i]);
+    huge_free(t->pieces, PIECE_TABLE);
     Table* tables[2] = {&t->vocab, &t->special};
     for (int i = 0; i < 2; ++i) {
         free(tables[i]->arena.p); free(tables[i]->off); free(tables[i]->len);

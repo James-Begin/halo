@@ -155,6 +155,17 @@ def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges, split):
 
 
 @pytest.mark.parametrize("split", SPLITS.values(), ids=SPLITS.keys())
+def test_threads_filling_the_shared_piece_cache_encode_as_one_thread(compiled, split):
+    """Every thread reads the one piece cache while each fills its own slots, from the first call on."""
+    reference = _train(False, split)
+    texts = (PROBES + CORPUS + _random_texts(500)) * 8  # each piece recurs in the documents of several threads
+    expected = [encoding.ids for encoding in reference.encode_batch(texts, add_special_tokens=False)]
+    tokenizer = bpe.load_byte_level_bpe(reference.to_str().encode())
+    assert tokenizer.encode_batch(texts, parallel=True).to_list() == expected
+    assert tokenizer.encode_batch(texts[::-1], parallel=True).to_list() == expected[::-1]
+
+
+@pytest.mark.parametrize("split", SPLITS.values(), ids=SPLITS.keys())
 def test_reference_payload_encodes_its_texts_as_the_whole_file_does(compiled, split):
     reference = _train(True, split)
     payload = json.dumps(json.loads(reference.to_str()), indent=1).encode()  # entries on their own lines too
