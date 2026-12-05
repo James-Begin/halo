@@ -1,5 +1,6 @@
-"""Gigatoken built straight from a model's ``tokenizer.json`` for raw-document bakes, verified against the tokenizer
-the Transformers loader would build (``tokenizer_file_reference.py``, in a child process)."""
+"""A native encoder built straight from a model's ``tokenizer.json`` for raw-document bakes (Halo's byte-level BPE where
+it covers the file, else Gigatoken), verified against the tokenizer the Transformers loader would build
+(``tokenizer_file_reference.py``, in a child process)."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from typing import Any
 import pyarrow as pa
 from transformers.utils import is_mistral_common_available
 
+from halo.model_loading.byte_level_bpe import load_byte_level_bpe
 from halo.model_loading.tokenizer_backend import MAX_SPECIAL_TOKEN_PROBES, PROBE_TEXTS, encode_gigatoken_documents
 
 try:
@@ -99,7 +101,7 @@ def _load_document_encoders(
         snapshot.seek(0)
         command = [sys.executable, str(script)]
         with subprocess.Popen(command, stdin=snapshot, stdout=output) as reference:
-            native = gigatoken.Tokenizer.from_json(payload)
+            native = load_byte_level_bpe(payload) or gigatoken.Tokenizer.from_json(payload)
 
             def reference_result() -> dict | None:
                 status = reference.wait()
