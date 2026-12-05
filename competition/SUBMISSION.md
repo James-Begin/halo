@@ -17,9 +17,12 @@ update this file in the same commit as the manifest, and state no number here th
 
 A packed raw-text bake of a local Parquet string column now streams it instead of going through a `datasets` map
 (`halo/data/preprocessed/parquet_text.py`). Independent groups of Parquet pages, or runs of row groups, decode in
-parallel (`halo/data/sources/parquet_pages.py`). Gigatoken loads straight from `tokenizer.json` and encodes on its
-native thread pool, while a child process builds the Hugging Face tokenizer to check the IDs before the bake is
-published (`halo/model_loading/tokenizer_file.py`). A best-fit-decreasing packer in TRL's order writes packed Arrow
+parallel (`halo/data/sources/parquet_pages.py`). Mistral's `tokenizer.json` loads into Halo's own byte-level BPE
+encoder, plain C that `gcc` compiles in the background at import into a fresh temporary directory
+(`halo/model_loading/byte_level_bpe.py`, `csrc/byte_level_bpe.c`): it reads the vocabulary and merges in about 75 ms
+with the GIL released, where Gigatoken's loader holds the GIL for over 250 ms, and encodes on 16 threads. Meanwhile a
+child process builds the Hugging Face tokenizer to check the IDs before the bake is published
+(`halo/model_loading/tokenizer_file.py`); any other tokenizer, or a host without a C compiler, keeps Gigatoken. A best-fit-decreasing packer in TRL's order writes packed Arrow
 batches in source order (`halo/data/pipeline/document_packing.py`), and that file becomes the artifact without a
 second write. `HALO_RAW_TEXT_GIGATOKEN=1` selects Gigatoken for raw-text bakes. Packed rows and token IDs are the
 same as the base's.
@@ -30,7 +33,7 @@ Rows per second over the whole pinned FineWeb-Edu sample, Mistral Small 4's toke
 16 pinned CPUs on an AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only, 3 interleaved cold repeats per side after a
 discarded warm-up, no seed (deterministic):
 
-- whole sample: 3408.3 rows/s on the base, 136425.6 rows/s with the change, gain 40.0273. Every check passed
+- whole sample: 3465.4 rows/s on the base, 148588.4 rows/s with the change, gain 42.8782. Every check passed
   (inputs, batch_digests, cold_launches, whole_launch).
 
 ## How to reproduce
@@ -45,8 +48,8 @@ cache, download included.
 ## What it builds on
 
 [Gigatoken](https://github.com/marcelroed/gigatoken), the Rust BPE encoder Halo already ships as its optional
-`halo[gigatoken]` extra: its `from_json` loader and native batch encoder do the tokenization. The streaming
-reader, page-window decode, direct tokenizer load with its deferred check, packer and artifact reuse are this work.
+`halo[gigatoken]` extra, is the fallback encoder for tokenizers the C encoder does not cover. The streaming reader,
+page-window decode, C encoder, direct tokenizer load with its deferred check, packer and artifact reuse are this work.
 
 ## Limits
 
