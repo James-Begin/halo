@@ -12,12 +12,15 @@ import pytest
 from datasets import Dataset
 from huggingface_hub import try_to_load_from_cache
 from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import BPE
 
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.model_loading import tokenizer_backend as tb
 from halo.model_loading import tokenizer_file as tf
+from halo.model_loading import tokenizer_file_reference as tfr
 from halo.model_loading.tokenizer_backend import (
     TOKENIZER_BACKENDS,
     GigatokenTokenizerProxy,
@@ -324,6 +327,13 @@ def test_a_backend_that_diverges_on_special_tokens_is_rejected(monkeypatch):
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     with pytest.raises(ValueError, match="diverges"):
         tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
+
+
+def test_the_reference_vocabulary_counts_an_added_token_the_model_holds_once():
+    reference = Tokenizer(BPE({"a": 0, "b": 1, "ab": 2}, [("a", "b")]))
+    reference.add_special_tokens(["b", "<x>", "<y>"])
+    assert reference.get_vocab_size() == 5
+    assert tfr._vocabulary_size(reference) == 5
 
 
 if __name__ == "__main__":
