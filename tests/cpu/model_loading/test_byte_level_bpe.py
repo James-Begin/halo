@@ -116,6 +116,20 @@ def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges, split):
     assert rows.to_list() == expected[7:507]
 
 
+@pytest.mark.parametrize("split", [bpe.TEKKEN_SPLIT, bpe.O200K_SPLIT], ids=["tekken", "o200k"])
+def test_reference_payload_encodes_its_texts_as_the_whole_file_does(compiled, split):
+    reference = _train(True, split)
+    payload = json.dumps(json.loads(reference.to_str()), indent=1).encode()  # entries on their own lines too
+    tokenizer = bpe.load_byte_level_bpe(payload)
+    texts = PROBES[:12] + _random_texts(20)
+    trimmed = Tokenizer.from_buffer(tokenizer.reference_payload(payload, texts))
+    assert len(json.loads(trimmed.to_str())["model"]["merges"]) < len(json.loads(payload)["model"]["merges"])
+    assert trimmed.get_vocab(with_added_tokens=True) == reference.get_vocab(with_added_tokens=True)
+    assert trimmed.get_added_tokens_decoder() == reference.get_added_tokens_decoder()
+    expected = [encoding.ids for encoding in reference.encode_batch(texts, add_special_tokens=False)]
+    assert [encoding.ids for encoding in trimmed.encode_batch(texts, add_special_tokens=False)] == expected
+
+
 def _variant(edit) -> bytes:
     document = json.loads(_train(True).to_str())
     edit(document)
