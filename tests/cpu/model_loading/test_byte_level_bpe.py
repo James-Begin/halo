@@ -194,6 +194,22 @@ def test_merges_whose_strings_look_like_entry_boundaries_load_alike(compiled):
         assert tokenizer.encode_batch(texts).to_list() == expected
 
 
+def test_a_merge_of_a_byte_fallback_token_keeps_sentencepiece_words_whole_at_text_boundaries(compiled):
+    """A merge that joins a byte fallback token to text builds a name, such as '<0x9C>,', that no text shows."""
+    document = json.loads(_train_sentencepiece(False).to_str())
+    vocab = document["model"]["vocab"]
+    vocab[","] = vocab.get(",", len(vocab))
+    vocab["<0x9C>,"] = len(vocab)
+    document["model"]["merges"].insert(0, ["<0x9C>", ","])
+    payload = json.dumps(document).encode()
+    texts = ["\u4e1c,", "a\u4e1c,b \u4e1c, x,y", *PROBES[:12]]  # U+4E1C is E4 B8 9C, outside the vocabulary
+    expected = [
+        encoding.ids for encoding in Tokenizer.from_buffer(payload).encode_batch(texts, add_special_tokens=False)
+    ]
+    assert vocab["<0x9C>,"] in expected[0]
+    assert bpe.load_byte_level_bpe(payload).encode_batch(texts).to_list() == expected
+
+
 def _variant(edit, split: str = bpe.TEKKEN_SPLIT) -> bytes:
     document = json.loads(_train(True, split).to_str())
     edit(document)
