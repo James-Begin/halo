@@ -1,0 +1,727 @@
+// Byte-level BPE for raw-document bakes (byte_level_bpe.py): the Tekken split regex of Mistral and Nemotron
+// tokenizer.json files, ByteLevel without its own regex, optional ignore_merges, and added tokens matched
+// leftmost-longest before the split, as Hugging Face Tokenizers does. Plain C and pthreads, compiled at import.
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+
+#include "unicode_classes.h"
+
+// ---------------------------------------------------------------- character classes
+enum { C_LU = 1, C_LL = 2, C_LT = 4, C_LM = 8, C_LO = 16, C_M = 32, C_N = 64, C_WS = 128 };
+#define C_L (C_LU | C_LL | C_LT | C_LM | C_LO)
+#define C_U (C_LU | C_LT | C_LM | C_LO | C_M)  // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+#define C_W (C_LL | C_LM | C_LO | C_M)         // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+#define F_CRLF 0x100
+#define F_SPACE 0x200
+#define F_SLASH 0x400
+enum { A_UP = 1, A_LO = 2, A_DIG = 4, A_WS = 8, A_CRLF = 16, A_PUNCT = 32, A_HI = 64 };
+#define A_LET (A_UP | A_LO)
+
+static uint8_t g_bmp[65536];  // classes of the Basic Multilingual Plane
+static uint8_t g_asc[256];    // ASCII byte classes; A_HI for any byte of a multi-byte character
+static int16_t g_inv[324];    // byte-level alphabet code point -> byte, -1 outside it
+static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+
+static uint8_t class_slow(uint32_t cp) {
+    int lo = 0, hi = UNICODE_CLASS_RANGES - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (UNICODE_CLASSES[mid][0] <= cp) lo = mid; else hi = mid - 1;
+    }
+    return (uint8_t)UNICODE_CLASSES[lo][2];
+}
+static inline uint8_t class_of(uint32_t cp) { return cp < 65536 ? g_bmp[cp] : class_slow(cp); }
+
+static void init_tables(void) {
+    for (uint32_t cp = 0; cp < 65536; ++cp) g_bmp[cp] = class_slow(cp);
+    for (int c = 0; c < 256; ++c) {
+        if (c >= 128) { g_asc[c] = A_HI; continue; }
+        uint8_t k = g_bmp[c], f = 0;
+        if (k & C_LU) f |= A_UP;
+        if (k & C_LL) f |= A_LO;
+        if (k & C_N) f |= A_DIG;
+        if (k & C_WS) f |= A_WS;
+        if (c == '\r' || c == '\n') f |= A_CRLF;
+        if (!(k & (C_WS | C_L | C_N))) f |= A_PUNCT;
+        g_asc[c] = f;
+    }
+    // GPT-2's bytes_to_unicode: printable Latin-1 bytes spell themselves, the rest take code points from 256 up.
+    for (int i = 0; i < 324; ++i) g_inv[i] = -1;
+    int n = 0;
+    for (int b = 0; b < 256; ++b) {
+        int keep = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        g_inv[keep ? b : 256 + n++] = (int16_t)b;
+    }
+}
+
+// ---------------------------------------------------------------- hashing and tables
+static inline uint64_t hash_bytes(const uint8_t* p, size_t n) {
+    uint64_t h = 1469598103934665603ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0x100000001b3ull; h ^= h >> 32; }
+    for (; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ull; h ^= h >> 32;
+    return h;
+}
+static inline uint64_t mix(uint64_t x) {
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
+    return x;
+}
+// Up to 8 bytes as one little-endian word; reads 8 bytes when at least 8 are readable.
+static inline uint64_t pack8(const uint8_t* p, size_t m, size_t avail) {
+    uint64_t k = 0;
+    if (avail >= 8) { memcpy(&k, p, 8); return m == 8 ? k : k & ((1ull << (8 * m)) - 1); }
+    for (size_t i = 0; i < m; ++i) k |= (uint64_t)p[i] << (8 * i);
+    return k;
+}
+
+typedef struct { uint8_t* p; size_t n, cap; } Buf;
+static inline void bput(Buf* b, const void* s, size_t n) {
+    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = (uint8_t*)realloc(b->p, b->cap); }
+    memcpy(b->p + b->n, s, n); b->n += n;
+}
+static inline void bchar(Buf* b, uint8_t c) { bput(b, &c, 1); }
+
+// Bytes -> id over an arena; one 32-byte slot per entry, keys of up to 23 bytes inline.
+typedef struct { uint32_t hlo; int32_t id; uint8_t len; uint8_t key[23]; } VSlot;
+typedef struct { Buf arena; uint32_t *off, *len; VSlot* slots; size_t mask; } Table;
+
+static inline int32_t table_find(const Table* t, const uint8_t* p, size_t n) {
+    uint64_t h = hash_bytes(p, n); uint32_t hlo = (uint32_t)(h >> 40) | 1;
+    for (size_t i = h & t->mask;; i = (i + 1) & t->mask) {
+        const VSlot* s = &t->slots[i];
+        if (!s->hlo) return -1;
+        if (s->hlo != hlo) continue;
+        if (n <= 23 ? (s->len == n && !memcmp(s->key, p, n))
+                    : (s->len == 255 && t->len[s->id] == n && !memcmp(t->arena.p + t->off[s->id], p, n)))
+            return s->id;
+    }
+}
+// Entries (id, offset, length) into t->arena; ids may repeat a key only once (the first wins).
+static void table_build(Table* t, uint32_t max_id, const uint32_t* ids, size_t count, const uint32_t* offs, const uint32_t* lens) {
+    t->off = (uint32_t*)calloc(max_id + 1, 4); t->len = (uint32_t*)calloc(max_id + 1, 4);
+    size_t cap = 16; while (cap < count * 2) cap <<= 1;
+    t->slots = (VSlot*)calloc(cap, sizeof(VSlot)); t->mask = cap - 1;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* k = t->arena.p + offs[i];
+        if (table_find(t, k, lens[i]) >= 0) continue;
+        t->off[ids[i]] = offs[i]; t->len[ids[i]] = lens[i];
+        uint64_t h = hash_bytes(k, lens[i]);
+        for (size_t j = h & t->mask;; j = (j + 1) & t->mask)
+            if (!t->slots[j].hlo) {
+                VSlot* s = &t->slots[j];
+                s->hlo = (uint32_t)(h >> 40) | 1; s->id = (int32_t)ids[i];
+                if (lens[i] <= 23) { s->len = (uint8_t)lens[i]; memcpy(s->key, k, lens[i]); } else s->len = 255;
+                break;
+            }
+    }
+}
+
+typedef struct { uint64_t key; uint32_t len; int32_t id; } ShortSlot;  // vocab entries of up to 8 bytes
+typedef struct { uint64_t key, val; } MergeSlot;  // (left + 1) << 32 | (right + 1) -> rank << 32 | merged id
+
+typedef struct {
+    Table vocab, special;
+    ShortSlot* short_slots; size_t short_mask;
+    MergeSlot* merges; size_t merge_mask;
+    int32_t byte_id[256];
+    int ignore_merges;
+    uint8_t sp_first[256], sp_last[256], sp_pair[8192];
+    size_t sp_min, sp_max;
+    int sp_distinct; uint8_t sp_byte[2];
+    long n_vocab, n_merges, n_unresolved, n_outside_alphabet, n_special;
+    void* workers[256];  // per-thread caches, kept across calls
+    pthread_mutex_t lock;
+} Tok;
+
+static inline int32_t short_find(const Tok* t, uint64_t k, uint32_t m) {
+    for (size_t i = mix(k ^ ((uint64_t)m << 59)) & t->short_mask;; i = (i + 1) & t->short_mask) {
+        const ShortSlot* s = &t->short_slots[i];
+        if (!s->len) return -1;
+        if (s->key == k && s->len == m) return s->id;
+    }
+}
+static inline int merge_find(const Tok* t, uint32_t a, uint32_t b, uint64_t* v) {
+    uint64_t k = ((uint64_t)(a + 1) << 32) | (b + 1);
+    for (size_t i = mix(k) & t->merge_mask;; i = (i + 1) & t->merge_mask) {
+        if (!t->merges[i].key) return 0;
+        if (t->merges[i].key == k) { *v = t->merges[i].val; return 1; }
+    }
+}
+
+// ---------------------------------------------------------------- JSON strings
+static inline uint32_t hex4(const char* p) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) { char c = p[i]; v = v * 16 + (c <= '9' ? c - '0' : (c | 32) - 'a' + 10); }
+    return v;
+}
+static void put_utf8(Buf* o, uint32_t c) {
+    if (c < 0x80) bchar(o, (uint8_t)c);
+    else if (c < 0x800) { bchar(o, 0xC0 | c >> 6); bchar(o, 0x80 | (c & 63)); }
+    else if (c < 0x10000) { bchar(o, 0xE0 | c >> 12); bchar(o, 0x80 | (c >> 6 & 63)); bchar(o, 0x80 | (c & 63)); }
+    else { bchar(o, 0xF0 | c >> 18); bchar(o, 0x80 | (c >> 12 & 63)); bchar(o, 0x80 | (c >> 6 & 63)); bchar(o, 0x80 | (c & 63)); }
+}
+// The JSON string at *pp (on its opening quote) into out, leaving *pp past the closing quote.
+static void parse_string(const char** pp, Buf* out) {
+    const char* p = *pp + 1; out->n = 0;
+    for (;;) {
+        const char* s = p;
+        while (*p != '"' && *p != '\\') ++p;
+        bput(out, s, p - s);
+        if (*p == '"') { *pp = p + 1; return; }
+        ++p; char e = *p++;
+        switch (e) {
+            case 'n': bchar(out, '\n'); break; case 't': bchar(out, '\t'); break; case 'r': bchar(out, '\r'); break;
+            case 'b': bchar(out, '\b'); break; case 'f': bchar(out, '\f'); break;
+            case 'u': {
+                uint32_t c = hex4(p); p += 4;
+                if (c >= 0xD800 && c < 0xDC00 && p[0] == '\\' && p[1] == 'u') { c = 0x10000 + ((c - 0xD800) << 10) + (hex4(p + 2) - 0xDC00); p += 6; }
+                put_utf8(out, c); break;
+            }
+            default: bchar(out, (uint8_t)e);
+        }
+    }
+}
+static inline void skip_space(const char** p) { while (**p == ' ' || **p == '\n' || **p == '\r' || **p == '\t') ++*p; }
+
+// A token spelled in the byte-level alphabet -> its raw bytes; 0 when a code point lies outside the alphabet.
+static int to_raw(const Buf* key, Buf* raw) {
+    raw->n = 0;
+    const uint8_t* p = key->p; const uint8_t* e = p + key->n;
+    while (p < e) {
+        uint32_t c = *p;
+        if (c < 0x80) p += 1;
+        else if (c < 0xE0) { c = (c & 31) << 6 | (p[1] & 63); p += 2; }
+        else if (c < 0xF0) { c = (c & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63); p += 3; }
+        else { c = (c & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63); p += 4; }
+        if (c >= 324 || g_inv[c] < 0) return 0;
+        bchar(raw, (uint8_t)g_inv[c]);
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------- load
+// vocab: the model's "vocab" object (on its '{'); merges: its "merges" array (on its '['). Added tokens come as
+// raw bytes back to back (special_offsets has special_count + 1 entries). The caller checks bpe_stat before use.
+void* bpe_load(const char* vocab, const char* merges, int ignore_merges, const uint8_t* special_data,
+               const int64_t* special_offsets, const int32_t* special_ids, int special_count) {
+    pthread_once(&g_once, init_tables);
+    Tok* t = (Tok*)calloc(1, sizeof(Tok));
+    pthread_mutex_init(&t->lock, 0);
+    t->ignore_merges = ignore_merges;
+    Buf key = {0}, raw = {0};
+    {
+        uint32_t max_id = 0;
+        uint32_t *ids = malloc((special_count + 1) * 4), *offs = malloc((special_count + 1) * 4), *lens = malloc((special_count + 1) * 4);
+        for (int i = 0; i < special_count; ++i) {
+            const uint8_t* s = special_data + special_offsets[i];
+            size_t n = (size_t)(special_offsets[i + 1] - special_offsets[i]);
+            if (!n) continue;
+            ids[t->n_special] = (uint32_t)special_ids[i]; offs[t->n_special] = (uint32_t)t->special.arena.n; lens[t->n_special] = (uint32_t)n;
+            ++t->n_special;
+            if ((uint32_t)special_ids[i] > max_id) max_id = (uint32_t)special_ids[i];
+            bput(&t->special.arena, s, n);
+            t->sp_first[s[0]] = 1; t->sp_last[s[n - 1]] = 1;
+            if (n >= 2) { unsigned pq = s[0] << 8 | s[1]; t->sp_pair[pq >> 3] |= 1 << (pq & 7); }
+            if (!t->sp_min || n < t->sp_min) t->sp_min = n;
+            if (n > t->sp_max) t->sp_max = n;
+        }
+        table_build(&t->special, max_id, ids, (size_t)t->n_special, offs, lens);
+        free(ids); free(offs); free(lens);
+        for (int c = 0; c < 256; ++c)
+            if (t->sp_first[c]) { if (t->sp_distinct < 2) t->sp_byte[t->sp_distinct] = (uint8_t)c; ++t->sp_distinct; }
+    }
+    const char* p = vocab + 1;
+    skip_space(&p);
+    size_t cap = 1 << 16, count = 0;
+    uint32_t *offs = malloc(cap * 4), *lens = malloc(cap * 4), *ids = malloc(cap * 4);
+    uint32_t max_id = 0;
+    while (*p == '"') {
+        parse_string(&p, &key);
+        skip_space(&p); ++p; skip_space(&p);
+        long id = strtol(p, (char**)&p, 10);
+        if (!to_raw(&key, &raw)) { ++t->n_outside_alphabet; raw.n = 0; bput(&raw, key.p, key.n); }
+        if (count == cap) { cap *= 2; offs = realloc(offs, cap * 4); lens = realloc(lens, cap * 4); ids = realloc(ids, cap * 4); }
+        offs[count] = (uint32_t)t->vocab.arena.n; lens[count] = (uint32_t)raw.n; ids[count] = (uint32_t)id; ++count;
+        if ((uint32_t)id > max_id) max_id = (uint32_t)id;
+        bput(&t->vocab.arena, raw.p, raw.n);
+        skip_space(&p); if (*p == ',') { ++p; skip_space(&p); }
+    }
+    table_build(&t->vocab, max_id, ids, count, offs, lens);
+    t->n_vocab = (long)count;
+    size_t short_cap = 16; while (short_cap < count * 2) short_cap <<= 1;
+    t->short_slots = (ShortSlot*)calloc(short_cap, sizeof(ShortSlot)); t->short_mask = short_cap - 1;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t m = lens[i];
+        if (!m || m > 8) continue;
+        uint64_t k = pack8(t->vocab.arena.p + offs[i], m, 0);
+        for (size_t j = mix(k ^ ((uint64_t)m << 59)) & t->short_mask;; j = (j + 1) & t->short_mask)
+            if (!t->short_slots[j].len) { t->short_slots[j].key = k; t->short_slots[j].len = m; t->short_slots[j].id = (int32_t)ids[i]; break; }
+            else if (t->short_slots[j].key == k && t->short_slots[j].len == m) break;
+    }
+    free(offs); free(lens); free(ids);
+    for (int b = 0; b < 256; ++b) { uint8_t c = (uint8_t)b; t->byte_id[b] = table_find(&t->vocab, &c, 1); }
+    p = merges + 1;
+    skip_space(&p);
+    size_t merge_cap = 16; while (merge_cap < count * 4) merge_cap <<= 1;
+    t->merges = calloc(merge_cap, sizeof(MergeSlot)); t->merge_mask = merge_cap - 1;
+    Buf a = {0}, b = {0}, ra = {0}, rb = {0}, ab = {0};
+    uint32_t rank = 0;
+    while (*p == '[' || *p == '"') {
+        if (*p == '[') {
+            ++p; skip_space(&p); parse_string(&p, &a); skip_space(&p); ++p; skip_space(&p); parse_string(&p, &b); skip_space(&p); ++p;
+        } else {
+            parse_string(&p, &ab);
+            uint8_t* sp = memchr(ab.p, ' ', ab.n);
+            if (!sp) { ++t->n_unresolved; ++rank; skip_space(&p); if (*p == ',') { ++p; skip_space(&p); } continue; }
+            a.n = 0; bput(&a, ab.p, sp - ab.p); b.n = 0; bput(&b, sp + 1, ab.n - (sp - ab.p) - 1);
+        }
+        int ok = to_raw(&a, &ra) && to_raw(&b, &rb);
+        int32_t ia = ok ? table_find(&t->vocab, ra.p, ra.n) : -1, ib = ok ? table_find(&t->vocab, rb.p, rb.n) : -1;
+        ab.n = 0; bput(&ab, ra.p, ra.n); bput(&ab, rb.p, rb.n);
+        int32_t im = ok ? table_find(&t->vocab, ab.p, ab.n) : -1;
+        if (ia < 0 || ib < 0 || im < 0) ++t->n_unresolved;
+        else {
+            uint64_t k = ((uint64_t)(ia + 1) << 32) | (uint32_t)(ib + 1);
+            for (size_t i = mix(k) & t->merge_mask;; i = (i + 1) & t->merge_mask) {
+                if (!t->merges[i].key) { t->merges[i].key = k; t->merges[i].val = ((uint64_t)rank << 32) | (uint32_t)im; break; }
+                if (t->merges[i].key == k) break;  // the lowest rank wins
+            }
+        }
+        ++rank;
+        skip_space(&p); if (*p == ',') { ++p; skip_space(&p); }
+    }
+    t->n_merges = rank;
+    free(a.p); free(b.p); free(ra.p); free(rb.p); free(ab.p); free(key.p); free(raw.p);
+    return t;
+}
+
+// 0 vocab entries, 1 merges, 2 merges whose parts or result are not in the vocab, 3 vocab entries outside the
+// byte-level alphabet, 4 added tokens, 5 bytes with no vocab entry.
+long bpe_stat(void* h, int which) {
+    Tok* t = (Tok*)h;
+    switch (which) {
+        case 0: return t->n_vocab; case 1: return t->n_merges; case 2: return t->n_unresolved;
+        case 3: return t->n_outside_alphabet; case 4: return t->n_special;
+        default: { long m = 0; for (int b = 0; b < 256; ++b) m += t->byte_id[b] < 0; return m; }
+    }
+}
+
+// ---------------------------------------------------------------- per-thread worker
+typedef struct { int32_t* p; size_t n, cap; } I32;
+static inline void ipush(I32* v, int32_t x) {
+    if (v->n == v->cap) { v->cap = v->cap * 2 + 256; v->p = (int32_t*)realloc(v->p, v->cap * 4); }
+    v->p[v->n++] = x;
+}
+
+#define PIECE_BITS 16  // pieces of up to 16 bytes with up to 3 ids, direct-mapped
+#define WORD_BITS 18   // longer results, open addressing over arenas
+typedef struct { uint64_t k0, k1; uint8_t len, n, pad[2]; int32_t tok[3]; } PieceSlot;
+typedef struct { uint64_t h; uint32_t koff, klen, ioff, ilen; } WordSlot;
+
+typedef struct {
+    const Tok* t;
+    uint16_t* fl; uint32_t* off; size_t fcap;
+    int32_t *ids, *nx, *pv; uint64_t* heap; size_t icap;
+    PieceSlot* pieces;
+    WordSlot* words; size_t words_used; Buf word_keys; I32 word_ids;
+    I32* out;
+} Worker;
+
+static Worker* worker_new(const Tok* t) {
+    Worker* w = (Worker*)calloc(1, sizeof(Worker));
+    w->t = t;
+    w->pieces = (PieceSlot*)aligned_alloc(64, sizeof(PieceSlot) << PIECE_BITS);
+    memset(w->pieces, 0, sizeof(PieceSlot) << PIECE_BITS);
+    w->words = (WordSlot*)calloc(1u << WORD_BITS, sizeof(WordSlot));
+    return w;
+}
+static void worker_free(Worker* w) {
+    free(w->fl); free(w->off); free(w->ids); free(w->nx); free(w->pv); free(w->heap);
+    free(w->pieces); free(w->words); free(w->word_keys.p); free(w->word_ids.p); free(w);
+}
+
+static void heap_push(uint64_t* h, size_t* n, uint64_t x) {
+    size_t i = (*n)++;
+    while (i) { size_t p = (i - 1) / 2; if (h[p] <= x) break; h[i] = h[p]; i = p; }
+    h[i] = x;
+}
+static uint64_t heap_pop(uint64_t* h, size_t* n) {
+    uint64_t top = h[0], x = h[--*n];
+    size_t i = 0;
+    for (;;) {
+        size_t c = 2 * i + 1;
+        if (c >= *n) break;
+        if (c + 1 < *n && h[c + 1] < h[c]) ++c;
+        if (h[c] >= x) break;
+        h[i] = h[c]; i = c;
+    }
+    h[i] = x;
+    return top;
+}
+static void ensure_ids(Worker* w, size_t m) {
+    if (m <= w->icap) return;
+    w->icap = m * 2;
+    w->ids = realloc(w->ids, w->icap * 4); w->nx = realloc(w->nx, w->icap * 4); w->pv = realloc(w->pv, w->icap * 4);
+    w->heap = realloc(w->heap, w->icap * 2 * 8);
+}
+
+// Merges the byte ids of one piece, lowest rank first and leftmost among equals, appending the result to w->out.
+static void merge_piece(Worker* w, const uint8_t* s, size_t m) {
+    const Tok* t = w->t;
+    ensure_ids(w, m + 1);
+    int32_t* ids = w->ids;
+    size_t n = 0;
+    for (size_t i = 0; i < m; ++i) { int32_t b = t->byte_id[s[i]]; if (b >= 0) ids[n++] = b; }
+    uint64_t v;
+    if (n <= 64) {  // the rank of every adjacent pair in an array; a merge refreshes its two neighbours
+        uint64_t pr[64];
+        for (size_t i = 0; i + 1 < n; ++i) pr[i] = merge_find(t, (uint32_t)ids[i], (uint32_t)ids[i + 1], &v) ? v : ~0ull;
+        while (n > 1) {
+            uint64_t best = pr[0]; size_t at = 0;
+            for (size_t i = 1; i + 1 < n; ++i) if (pr[i] < best) { best = pr[i]; at = i; }
+            if (best == ~0ull) break;
+            ids[at] = (int32_t)(uint32_t)best;
+            memmove(ids + at + 1, ids + at + 2, (n - at - 2) * 4);
+            memmove(pr + at + 1, pr + at + 2, (n - at - 2) * 8);
+            --n;
+            if (at > 0) pr[at - 1] = merge_find(t, (uint32_t)ids[at - 1], (uint32_t)ids[at], &v) ? v : ~0ull;
+            if (at + 1 < n) pr[at] = merge_find(t, (uint32_t)ids[at], (uint32_t)ids[at + 1], &v) ? v : ~0ull;
+        }
+        for (size_t i = 0; i < n; ++i) ipush(w->out, ids[i]);
+        return;
+    }
+    int32_t *nx = w->nx, *pv = w->pv; uint64_t* h = w->heap; size_t hn = 0;  // a linked list and a heap
+    for (size_t i = 0; i < n; ++i) { nx[i] = i + 1 < n ? (int32_t)(i + 1) : -1; pv[i] = (int32_t)i - 1; }
+    for (size_t i = 0; i + 1 < n; ++i)
+        if (merge_find(t, (uint32_t)ids[i], (uint32_t)ids[i + 1], &v)) heap_push(h, &hn, (v >> 32) << 32 | i);
+    while (hn) {
+        uint64_t top = heap_pop(h, &hn);
+        uint32_t rank = (uint32_t)(top >> 32), pos = (uint32_t)top;
+        if (ids[pos] < 0 || nx[pos] < 0) continue;
+        if (!merge_find(t, (uint32_t)ids[pos], (uint32_t)ids[nx[pos]], &v) || (uint32_t)(v >> 32) != rank) continue;
+        ids[pos] = (int32_t)(uint32_t)v;
+        int32_t r = nx[pos];
+        ids[r] = -1; nx[pos] = nx[r]; if (nx[r] >= 0) pv[nx[r]] = (int32_t)pos;
+        if (pv[pos] >= 0 && merge_find(t, (uint32_t)ids[pv[pos]], (uint32_t)ids[pos], &v)) heap_push(h, &hn, (v >> 32) << 32 | (uint32_t)pv[pos]);
+        if (nx[pos] >= 0 && merge_find(t, (uint32_t)ids[pos], (uint32_t)ids[nx[pos]], &v)) heap_push(h, &hn, (v >> 32) << 32 | pos);
+    }
+    for (int32_t i = 0; i >= 0 && (size_t)i < n; i = nx[i]) ipush(w->out, ids[i]);
+}
+
+// One piece without the piece cache: a whole-vocab hit under ignore_merges, else the word cache, else merging.
+static void encode_piece_uncached(Worker* w, const uint8_t* s, size_t m, size_t avail) {
+    const Tok* t = w->t;
+    if (t->ignore_merges) {
+        int32_t id = m <= 8 ? short_find(t, pack8(s, m, avail), (uint32_t)m) : table_find(&t->vocab, s, m);
+        if (id >= 0) { ipush(w->out, id); return; }
+    }
+    const size_t mask = (1u << WORD_BITS) - 1;
+    uint64_t hh = 0; size_t slot = 0; int cacheable = m <= 128;
+    if (cacheable) {
+        hh = hash_bytes(s, m) | 1;
+        for (slot = hh & mask;; slot = (slot + 1) & mask) {
+            WordSlot* e = &w->words[slot];
+            if (!e->h) break;
+            if (e->h == hh && e->klen == m && !memcmp(w->word_keys.p + e->koff, s, m)) {
+                for (uint32_t i = 0; i < e->ilen; ++i) ipush(w->out, w->word_ids.p[e->ioff + i]);
+                return;
+            }
+        }
+    }
+    size_t start = w->out->n;
+    merge_piece(w, s, m);
+    if (!cacheable) return;
+    if (w->words_used * 2 > mask) {
+        memset(w->words, 0, sizeof(WordSlot) << WORD_BITS); w->words_used = 0; w->word_keys.n = 0; w->word_ids.n = 0;
+        for (slot = hh & mask; w->words[slot].h; slot = (slot + 1) & mask) {}
+    }
+    WordSlot* e = &w->words[slot];
+    e->h = hh; e->koff = (uint32_t)w->word_keys.n; e->klen = (uint32_t)m; e->ioff = (uint32_t)w->word_ids.n;
+    e->ilen = (uint32_t)(w->out->n - start);
+    bput(&w->word_keys, s, m);
+    for (size_t i = start; i < w->out->n; ++i) ipush(&w->word_ids, w->out->p[i]);
+    ++w->words_used;
+}
+
+static inline void encode_piece(Worker* w, const uint8_t* s, size_t m, size_t avail) {
+    if (m > 16) { encode_piece_uncached(w, s, m, avail); return; }
+    uint64_t k0, k1 = 0;
+    if (m <= 8) k0 = pack8(s, m, avail);
+    else { k0 = pack8(s, 8, avail); k1 = pack8(s + 8, m - 8, avail - 8); }
+    PieceSlot* u = &w->pieces[((k0 ^ (k1 * 0xff51afd7ed558ccdull) ^ m) * 0x9E3779B97F4A7C15ull) >> (64 - PIECE_BITS)];
+    I32* o = w->out;
+    if (u->len == m && u->k0 == k0 && u->k1 == k1) {
+        if (o->n + 3 > o->cap) { o->cap = o->cap * 2 + 256; o->p = (int32_t*)realloc(o->p, o->cap * 4); }
+        memcpy(o->p + o->n, u->tok, 12); o->n += u->n;
+        return;
+    }
+    size_t start = o->n;
+    encode_piece_uncached(w, s, m, avail);
+    size_t n = w->out->n - start;
+    if (n <= 3) { u->k0 = k0; u->k1 = k1; u->len = (uint8_t)m; u->n = (uint8_t)n; memcpy(u->tok, w->out->p + start, n * 4); }
+}
+
+// ---------------------------------------------------------------- the split regex
+//   [^\r\n\p{L}\p{N}]?[U]*[W]+ | [^\r\n\p{L}\p{N}]?[U]+[W]* | \p{N} | ' '?[^\s\p{L}\p{N}]+[\r\n/]*
+//   | \s*[\r\n]+ | \s+(?!\S) | \s+
+// with U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and W = [\p{Ll}\p{Lm}\p{Lo}\p{M}], leftmost-first with backtracking.
+// Returns the end char index of the match at char i of f[0, n), or -1; *hit is set when it looked past n.
+static long match_at(const uint16_t* f, long n, long i, int* hit) {
+#define IS(k, bits) ((k) < n ? (f[k] & (bits)) : (*hit = 1, 0))
+#define ISP(k) ((k) < n ? !(f[k] & (F_CRLF | C_L | C_N)) : (*hit = 1, 0))
+#define ISB(k) ((k) < n ? !(f[k] & (C_WS | C_L | C_N)) : (*hit = 1, 0))
+    for (int p = ISP(i) ? 1 : 0; p >= 0; --p) {
+        long s = i + p, a = s;
+        while (IS(a, C_U)) ++a;
+        for (long k = a; k >= s; --k)
+            if (IS(k, C_W)) { long j = k; while (IS(j, C_W)) ++j; return j; }
+    }
+    for (int p = ISP(i) ? 1 : 0; p >= 0; --p) {
+        long s = i + p, a = s;
+        while (IS(a, C_U)) ++a;
+        if (a > s) { while (IS(a, C_W)) ++a; return a; }
+    }
+    if (IS(i, C_N)) return i + 1;
+    for (int p = IS(i, F_SPACE) ? 1 : 0; p >= 0; --p) {
+        long s = i + p, a = s;
+        while (ISB(a)) ++a;
+        if (a > s) { while (IS(a, F_CRLF | F_SLASH)) ++a; return a; }
+    }
+    if (!IS(i, C_WS)) return -1;
+    long a = i;
+    while (IS(a, C_WS)) ++a;
+    for (long k = a - 1; k >= i; --k) if (f[k] & F_CRLF) return k + 1;
+    if (a == n) return a;
+    if (a - 1 > i) return a - 1;
+    return a;
+#undef IS
+#undef ISP
+#undef ISB
+}
+
+// s[0, len) -> per-char class flags and byte offsets; returns the char count. A truncated sequence counts as one byte.
+static long decode(Worker* w, const uint8_t* s, size_t len) {
+    if (len + 1 > w->fcap) {
+        w->fcap = (len + 1) * 2;
+        w->fl = realloc(w->fl, w->fcap * 2); w->off = realloc(w->off, w->fcap * 4);
+    }
+    long n = 0;
+    for (size_t p = 0; p < len;) {
+        uint32_t c = s[p]; size_t l = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+        if (p + l > len) l = 1;
+        if (l == 2) c = (c & 31) << 6 | (s[p + 1] & 63);
+        else if (l == 3) c = (c & 15) << 12 | (s[p + 1] & 63) << 6 | (s[p + 2] & 63);
+        else if (l == 4) c = (c & 7) << 18 | (s[p + 1] & 63) << 12 | (s[p + 2] & 63) << 6 | (s[p + 3] & 63);
+        uint16_t fl = c < 0x110000 ? class_of(c) : 0;
+        if (c == '\r' || c == '\n') fl |= F_CRLF; else if (c == ' ') fl |= F_SPACE; else if (c == '/') fl |= F_SLASH;
+        w->fl[n] = fl; w->off[n] = (uint32_t)p; ++n; p += l;
+    }
+    w->off[n] = (uint32_t)len;
+    return n;
+}
+
+// The match at byte i in a decoded window that grows while the match looked past its end.
+static size_t slow_match(Worker* w, const uint8_t* s, size_t len, size_t i) {
+    for (size_t win = 16;; win *= 4) {
+        size_t e = i + win < len ? i + win : len;
+        while (e < len && (s[e] & 0xC0) == 0x80) ++e;
+        long n = decode(w, s + i, e - i);
+        int hit = 0;
+        long j = match_at(w->fl, n, 0, &hit);
+        if (e == len || !hit) return i + (j < 0 ? w->off[1] : w->off[j]);
+    }
+}
+
+// The same regex where only ASCII decides it: the match end, or 0 when a non-ASCII byte could change it.
+static inline size_t fast_match(const uint8_t* s, size_t len, size_t i) {
+    const uint8_t* A = g_asc;
+    uint8_t c = A[s[i]];
+    if (c & A_HI) return 0;
+    size_t k = i;
+    if (!(c & (A_CRLF | A_LET | A_DIG)) && i + 1 < len) {  // [^\r\n\p{L}\p{N}]? ahead of a letter
+        uint8_t c1 = A[s[i + 1]];
+        if (c1 & A_HI) return 0;
+        if (c1 & A_LET) k = i + 1;
+    }
+    if (A[s[k]] & A_LET) {  // [A-Z]*[a-z]+ or [A-Z]+[a-z]*
+#ifdef __AVX2__
+        if (k + 32 <= len) {
+            __m256i x = _mm256_loadu_si256((const __m256i*)(s + k));
+            __m256i du = _mm256_sub_epi8(x, _mm256_set1_epi8('A')), dl = _mm256_sub_epi8(x, _mm256_set1_epi8('a'));
+            uint32_t U = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(du, _mm256_set1_epi8(25)), du));
+            uint32_t L = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(dl, _mm256_set1_epi8(25)), dl));
+            uint32_t a_off = (uint32_t)__builtin_ctz(~U | 0x80000000u);
+            uint32_t rest = ~(L >> a_off) & (0xFFFFFFFFu >> a_off);
+            if (a_off < 31 && rest) {
+                size_t b = k + a_off + (uint32_t)__builtin_ctz(rest);
+                return A[s[b]] & A_HI ? 0 : b;
+            }
+        }
+#endif
+        size_t a = k, b;
+        while (a < len && (A[s[a]] & A_UP)) ++a;
+        b = a;
+        while (b < len && (A[s[b]] & A_LO)) ++b;
+        if (b < len && (A[s[b]] & A_HI)) return 0;
+        return b;
+    }
+    if (c & A_DIG) return i + 1;
+    if (s[i] == ' ' || (c & A_PUNCT)) {  // ' '?[^\s\p{L}\p{N}]+[\r\n/]*
+        size_t s0 = s[i] == ' ' ? i + 1 : i, b = s0;
+        while (b < len && (A[s[b]] & A_PUNCT)) ++b;
+        if (b < len && (A[s[b]] & A_HI)) return 0;
+        if (b > s0) {
+            while (b < len && ((A[s[b]] & A_CRLF) || s[b] == '/')) ++b;
+            return b;
+        }
+    }
+    size_t a = i;  // whitespace
+    while (a < len && (A[s[a]] & A_WS)) ++a;
+    if (a < len && (A[s[a]] & A_HI)) return 0;
+    for (size_t q = a; q > i; --q) if (A[s[q - 1]] & A_CRLF) return q;
+    if (a == len) return a;
+    if (a - 1 > i) return a - 1;
+    return a;
+}
+
+static void encode_segment(Worker* w, const uint8_t* s, size_t len) {
+    for (size_t i = 0; i < len;) {
+        size_t j = fast_match(s, len, i);
+        if (!j) j = slow_match(w, s, len, i);
+        encode_piece(w, s + i, j - i, len - i);
+        i = j;
+    }
+}
+
+// The longest added token at s[q], or -1; its length in *l.
+static inline int32_t special_at(const Tok* t, const uint8_t* s, size_t len, size_t q, size_t* l) {
+    if (t->sp_min >= 2) {
+        if (q + 1 >= len) return -1;
+        unsigned pq = s[q] << 8 | s[q + 1];
+        if (!(t->sp_pair[pq >> 3] & (1 << (pq & 7)))) return -1;
+    }
+    size_t top = len - q < t->sp_max ? len - q : t->sp_max;
+    for (size_t k = top; k >= t->sp_min && k > 0; --k) {
+        if (!t->sp_last[s[q + k - 1]]) continue;
+        int32_t id = table_find(&t->special, s + q, k);
+        if (id >= 0) { *l = k; return id; }
+    }
+    return -1;
+}
+
+static void encode_doc(Worker* w, const uint8_t* s, size_t len) {
+    const Tok* t = w->t;
+    size_t pos = 0, l;
+    if (t->sp_distinct > 0 && t->sp_distinct <= 2) {  // memchr to each first byte an added token can start with
+        const uint8_t* n0 = memchr(s, t->sp_byte[0], len);
+        const uint8_t* n1 = t->sp_distinct == 2 ? memchr(s, t->sp_byte[1], len) : 0;
+        while (n0 || n1) {
+            const uint8_t* p = !n1 || (n0 && n0 < n1) ? n0 : n1;
+            size_t q = (size_t)(p - s), from = q + 1;
+            int32_t id = special_at(t, s, len, q, &l);
+            if (id >= 0) {
+                encode_segment(w, s + pos, q - pos);
+                ipush(w->out, id);
+                pos = from = q + l;
+            }
+            if (n0 && n0 < s + from) n0 = from < len ? memchr(s + from, t->sp_byte[0], len - from) : 0;
+            if (n1 && n1 < s + from) n1 = from < len ? memchr(s + from, t->sp_byte[1], len - from) : 0;
+        }
+    } else if (t->sp_distinct) {
+        for (size_t q = 0; q < len; ++q) {
+            if (!t->sp_first[s[q]]) continue;
+            int32_t id = special_at(t, s, len, q, &l);
+            if (id >= 0) {
+                encode_segment(w, s + pos, q - pos);
+                ipush(w->out, id);
+                pos = q + l; q = pos - 1;
+            }
+        }
+    }
+    encode_segment(w, s + pos, len - pos);
+}
+
+// ---------------------------------------------------------------- batch API
+#define CHUNK 128  // documents a thread takes at a time
+typedef struct {
+    Tok* t; const uint8_t* data; const int64_t* offs; int64_t n_docs;
+    int64_t* counts; I32* chunks; int64_t n_chunks; int64_t next; int wid;
+} Job;
+
+static void* run_worker(void* arg) {
+    Job* j = (Job*)arg;
+    int me = __atomic_fetch_add(&j->wid, 1, __ATOMIC_RELAXED);
+    Worker* w = (Worker*)j->t->workers[me];
+    if (!w) j->t->workers[me] = w = worker_new(j->t);
+    for (;;) {
+        int64_t c = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
+        if (c >= j->n_chunks) break;
+        // The chunk's output stays in this thread until it is done: chunk records share cache lines.
+        I32 local = {0};
+        w->out = &local;
+        int64_t end = (c + 1) * CHUNK < j->n_docs ? (c + 1) * CHUNK : j->n_docs;
+        for (int64_t d = c * CHUNK; d < end; ++d) {
+            size_t before = local.n;
+            encode_doc(w, j->data + j->offs[d], (size_t)(j->offs[d + 1] - j->offs[d]));
+            j->counts[d] = (int64_t)(local.n - before);
+        }
+        j->chunks[c] = local;
+    }
+    return 0;
+}
+
+// Encodes documents data[offs[d], offs[d + 1]) on `threads` threads; one call at a time per tokenizer.
+void* bpe_encode(void* h, const uint8_t* data, const int64_t* offs, int64_t n_docs, int threads) {
+    Tok* t = (Tok*)h;
+    Job* j = (Job*)calloc(1, sizeof(Job));
+    j->t = t; j->data = data; j->offs = offs; j->n_docs = n_docs;
+    j->counts = (int64_t*)calloc(n_docs + 1, 8);
+    j->n_chunks = (n_docs + CHUNK - 1) / CHUNK;
+    j->chunks = (I32*)calloc(j->n_chunks + 1, sizeof(I32));
+    if (threads > 256) threads = 256;
+    if (threads > j->n_chunks) threads = (int)j->n_chunks;
+    if (threads < 1) threads = 1;
+    pthread_t tid[256];
+    pthread_mutex_lock(&t->lock);
+    for (int i = 1; i < threads; ++i) pthread_create(&tid[i], 0, run_worker, j);
+    run_worker(j);
+    for (int i = 1; i < threads; ++i) pthread_join(tid[i], 0);
+    pthread_mutex_unlock(&t->lock);
+    return j;
+}
+
+int64_t bpe_result_total(void* r) {
+    Job* j = (Job*)r; int64_t s = 0;
+    for (int64_t c = 0; c < j->n_chunks; ++c) s += (int64_t)j->chunks[c].n;
+    return s;
+}
+
+// Ids back to back, and n_docs + 1 offsets into them.
+void bpe_result_copy(void* r, int32_t* ids, int64_t* offsets) {
+    Job* j = (Job*)r; int64_t s = 0;
+    offsets[0] = 0;
+    for (int64_t d = 0; d < j->n_docs; ++d) offsets[d + 1] = offsets[d] + j->counts[d];
+    for (int64_t c = 0; c < j->n_chunks; ++c) { memcpy(ids + s, j->chunks[c].p, j->chunks[c].n * 4); s += (int64_t)j->chunks[c].n; }
+}
+
+void bpe_result_free(void* r) {
+    Job* j = (Job*)r;
+    for (int64_t c = 0; c < j->n_chunks; ++c) free(j->chunks[c].p);
+    free(j->chunks); free(j->counts); free(j);
+}
+
+void bpe_free(void* h) {
+    Tok* t = (Tok*)h;
+    for (int i = 0; i < 256; ++i) if (t->workers[i]) worker_free((Worker*)t->workers[i]);
+    Table* tables[2] = {&t->vocab, &t->special};
+    for (int i = 0; i < 2; ++i) { free(tables[i]->arena.p); free(tables[i]->off); free(tables[i]->len); free(tables[i]->slots); }
+    free(t->short_slots); free(t->merges);
+    pthread_mutex_destroy(&t->lock);
+    free(t);
+}

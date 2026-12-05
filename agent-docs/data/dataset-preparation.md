@@ -280,7 +280,16 @@ bake can use all available CPUs, Gigatoken parallelizes encoding in its native t
 multiple Python workers. Plain local `tokenizer.json` assets load directly, and their IDs are checked against
 Hugging Face Tokenizers before the bake is published. That covers a tokenizer class that only rebuilds the file's
 pipeline in its constructor (`GemmaTokenizer`, `Qwen2Tokenizer`) once the pipeline it builds and the added tokens it
-keeps match the file's; tokenizer overrides or a selected Tekken backend use Transformers. Best-fit decreasing packing copies token spans after ordering and truncation, then adds EOS where it
+keeps match the file's; tokenizer overrides or a selected Tekken backend use Transformers.
+
+A byte-level BPE file that splits on the Tekken regex with no normalizer (Mistral, Nemotron) loads into
+Halo's own C encoder instead of Gigatoken (`halo/model_loading/byte_level_bpe.py`): the import starts `gcc` on
+`csrc/byte_level_bpe.c` in the background, into a fresh temporary directory per launch, and its loader reads the
+vocabulary and merges in about 75 ms where Gigatoken's `from_json` holds the GIL for 250 ms or more. Any other file, or
+a host without a C compiler, keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0` turns it off. `unicode_classes.h` holds the
+image's Unicode 15.0 classes; `csrc/generate_unicode_classes.py` rewrites it.
+
+Best-fit decreasing packing copies token spans after ordering and truncation, then adds EOS where it
 fits. Only the packed rows pass through scratch, and when they fit in one output shard the artifact reuses that
 Arrow file if scratch and the output share a filesystem and file access attributes. An input that needs feature
 decoding or a random train/test split uses the dataset loader.
