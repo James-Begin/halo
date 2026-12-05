@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Halo's C byte-level BPE against Hugging Face Tokenizers: small Tekken-, o200k- and Qwen-split BPEs (Qwen's with NFC)
-trained here, adversarial and random strings through every encode path, the files it must refuse, and the generated
-Unicode tables."""
+"""Halo's C BPE against Hugging Face Tokenizers: small Tekken-, o200k- and Qwen-split byte-level BPEs (Qwen's with NFC)
+and a SentencePiece-style one trained here, adversarial and random strings through every encode path, the files it must
+refuse, and the generated Unicode tables."""
 
 import json
 import random
@@ -67,11 +67,34 @@ PROBES = [
     " Ünïcödé" * 40,
     "x" * 5000 + "!",
     "\n" * 40 + " " * 40 + "y",
+    "x> </y> </ a  b \u2581c\u2581 \u2581\u2581",
 ]
-POOL = "aZ09 \t\n\r/.-_'\"<>[]sSINTéÉ́̀东 　\U0001f600ǅ٣ \x85ſrRvVlLdDmMtTeE\u0301\u0323\u1100\u1161\u11a8Å"
+SENTENCEPIECE = "sentencepiece"
+SPLITS = {"tekken": bpe.TEKKEN_SPLIT, "o200k": bpe.O200K_SPLIT, "qwen": bpe.QWEN_SPLIT, SENTENCEPIECE: SENTENCEPIECE}
+POOL = "aZ09 \t\n\r/.-_'\"<>[]\u2581sSINTéÉ́̀东 　\U0001f600ǅ٣ \x85ſrRvVlLdDmMtTeE\u0301\u0323\u1100\u1161\u11a8Å"
+
+
+def _train_sentencepiece(ignore_merges: bool) -> Tokenizer:
+    """Gemma's layout: one word per segment (so merges span spaces), raw UTF-8 vocabulary and <0xXX> byte fallback."""
+    tokenizer = Tokenizer(
+        models.BPE(unk_token="<unk>", fuse_unk=True, byte_fallback=True, ignore_merges=ignore_merges)
+    )
+    tokenizer.normalizer = normalizers.Replace(" ", "\u2581")
+    tokenizer.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous")
+    trainer = trainers.BpeTrainer(vocab_size=600, special_tokens=["<unk>"], show_progress=False)
+    tokenizer.train_from_iterator([line for text in CORPUS for line in text.splitlines()] * 20, trainer)
+    document = json.loads(tokenizer.to_str())
+    vocab = document["model"]["vocab"]
+    vocab.update({f"<0x{byte:02X}>": len(vocab) + byte for byte in range(256)})
+    return Tokenizer.from_str(json.dumps(document))
 
 
 def _train(ignore_merges: bool, split: str = bpe.TEKKEN_SPLIT) -> Tokenizer:
+    if split == SENTENCEPIECE:
+        tokenizer = _train_sentencepiece(ignore_merges)
+        tokenizer.add_special_tokens(SPECIALS)
+        tokenizer.add_tokens([AddedToken("zz", normalized=False)])
+        return tokenizer
     tokenizer = Tokenizer(models.BPE(ignore_merges=ignore_merges))
     tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
         [
@@ -112,7 +135,7 @@ def _random_texts(count: int) -> list[str]:
     return ["".join(rng.choice(POOL) for _ in range(rng.randint(0, 60))) for _ in range(count)]
 
 
-@pytest.mark.parametrize("split", [bpe.TEKKEN_SPLIT, bpe.O200K_SPLIT, bpe.QWEN_SPLIT], ids=["tekken", "o200k", "qwen"])
+@pytest.mark.parametrize("split", SPLITS.values(), ids=SPLITS.keys())
 @pytest.mark.parametrize("ignore_merges", [True, False])
 def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges, split):
     reference = _train(ignore_merges, split)
@@ -131,12 +154,12 @@ def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges, split):
     assert rows.to_list() == expected[7:507]
 
 
-@pytest.mark.parametrize("split", [bpe.TEKKEN_SPLIT, bpe.O200K_SPLIT, bpe.QWEN_SPLIT], ids=["tekken", "o200k", "qwen"])
+@pytest.mark.parametrize("split", SPLITS.values(), ids=SPLITS.keys())
 def test_reference_payload_encodes_its_texts_as_the_whole_file_does(compiled, split):
     reference = _train(True, split)
     payload = json.dumps(json.loads(reference.to_str()), indent=1).encode()  # entries on their own lines too
     tokenizer = bpe.load_byte_level_bpe(payload)
-    texts = PROBES[:12] + _random_texts(20)
+    texts = PROBES[:12] + PROBES[22:24] + _random_texts(20)  # the NFC cases too: merges are kept by normalized text
     trimmed = Tokenizer.from_buffer(tokenizer.reference_payload(payload, texts))
     assert len(json.loads(trimmed.to_str())["model"]["merges"]) < len(json.loads(payload)["model"]["merges"])
     assert trimmed.get_vocab(with_added_tokens=True) == reference.get_vocab(with_added_tokens=True)
@@ -145,8 +168,8 @@ def test_reference_payload_encodes_its_texts_as_the_whole_file_does(compiled, sp
     assert [encoding.ids for encoding in trimmed.encode_batch(texts, add_special_tokens=False)] == expected
 
 
-def _variant(edit) -> bytes:
-    document = json.loads(_train(True).to_str())
+def _variant(edit, split: str = bpe.TEKKEN_SPLIT) -> bytes:
+    document = json.loads(_train(True, split).to_str())
     edit(document)
     return json.dumps(document).encode()
 
@@ -174,9 +197,31 @@ def _missing_byte(document):
     del vocab["Ā"]  # byte 0x00 in the byte-level alphabet
 
 
+def _missing_fallback(document):
+    del document["model"]["vocab"]["<0x00>"]
+
+
+def _fallback_across_a_space(document):  # a merge of fallback tokens no text shows; the word split could not see it
+    document["model"]["vocab"]["<0x41>\u2581"] = len(document["model"]["vocab"])
+
+
+def _no_normalizer(document):
+    document["normalizer"] = None
+
+
+def _unknown_only(document):
+    document["model"]["byte_fallback"] = False
+
+
 @pytest.mark.parametrize("edit", [_pattern, _normalizer, _stripped_special, _byte_fallback, _missing_byte])
 def test_files_it_cannot_reproduce_are_refused(compiled, edit):
     assert bpe.load_byte_level_bpe(_variant(edit)) is None
+
+
+@pytest.mark.parametrize("edit", [_missing_fallback, _fallback_across_a_space, _no_normalizer, _unknown_only])
+def test_sentencepiece_files_it_cannot_reproduce_are_refused(compiled, edit):
+    assert bpe.load_byte_level_bpe(_variant(lambda document: None, SENTENCEPIECE)) is not None
+    assert bpe.load_byte_level_bpe(_variant(edit, SENTENCEPIECE)) is None
 
 
 def test_nothing_compiles_without_the_raw_text_flag(monkeypatch):
