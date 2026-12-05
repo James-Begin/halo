@@ -1,4 +1,5 @@
-"""Writes unicode_classes.h: the Unicode classes byte_level_bpe.c's split regex reads, as sorted ranges of equal bits.
+"""Writes unicode_classes.h: the Unicode classes byte_level_bpe.c's split regexes read, as sorted ranges of equal bits,
+and the tables of its NFC normalizer: combining classes, quick-check ranges, canonical decompositions and compositions.
 
 Run as `python generate_unicode_classes.py <out.h>` under the image's Python, whose `unicodedata` sets the version.
 """
@@ -29,6 +30,46 @@ def _bits(cp: int) -> int:
     return CATEGORY_BITS.get(category, 0) | (WS if space else 0)
 
 
+HANGUL = range(0xAC00, 0xD7A4)
+
+
+def _nfc_tables() -> tuple[list, list, list, list, list]:
+    """Combining classes, ranges that fail NFC's quick check, full canonical decompositions (Hangul is algorithmic),
+    their code point pool and primary compositions."""
+    ccc = [(cp, unicodedata.combining(chr(cp))) for cp in range(0x110000) if unicodedata.combining(chr(cp))]
+    decompositions, pool, compositions, second = [], [], [], set()
+    for cp in range(0x110000):
+        mapping = unicodedata.decomposition(chr(cp))
+        if cp in HANGUL or not mapping or mapping.startswith("<"):
+            continue
+        full = [ord(c) for c in unicodedata.normalize("NFD", chr(cp))]
+        decompositions.append((cp, len(pool), len(full)))
+        pool += full
+        parts = [int(part, 16) for part in mapping.split()]
+        if len(parts) == 2 and unicodedata.normalize("NFC", chr(parts[0]) + chr(parts[1])) == chr(cp):
+            compositions.append((parts[0], parts[1], cp))
+            second.add(parts[1])
+    second.update(range(0x1161, 0x1176), range(0x11A8, 0x11C3))  # Hangul vowels and trailing consonants
+    unsafe: list[list[int]] = []
+    for cp in range(0x110000):
+        if cp in second or unicodedata.normalize("NFC", chr(cp)) != chr(cp):
+            if unsafe and unsafe[-1][1] == cp - 1:
+                unsafe[-1][1] = cp
+            else:
+                unsafe.append([cp, cp])
+    compositions.sort()
+    return ccc, unsafe, decompositions, pool, compositions
+
+
+def _table(f, name: str, rows: list, width: int) -> None:
+    f.write(f"#define {name}_COUNT {len(rows)}\n")
+    shape = f"[{width}]" if width > 1 else ""
+    f.write(f"static const uint32_t {name}[{name}_COUNT]{shape} = {{\n")
+    cells = [f"{{{','.join(map(str, row))}}}" if width > 1 else str(row) for row in rows]
+    f.write(",\n".join(",".join(cells[i : i + 8]) for i in range(0, len(cells), 8)))
+    f.write("};\n")
+
+
 def main(path: str) -> None:
     ranges: list[list[int]] = []
     for cp in range(0x110000):
@@ -46,6 +87,18 @@ def main(path: str) -> None:
         cells = [f"{{{a},{b},{c}}}" for a, b, c in ranges]
         f.write(",\n".join(",".join(cells[i : i + 8]) for i in range(0, len(cells), 8)))
         f.write("};\n")
+        ccc, unsafe, decompositions, pool, compositions = _nfc_tables()
+        f.write(
+            "// NFC: (code point, combining class), quick-check No or Maybe ranges, (code point, pool offset, length)\n"
+        )
+        f.write(
+            "// of full canonical decompositions, their pool, (first, second, composite) of primary compositions.\n"
+        )
+        _table(f, "UNICODE_CCC", ccc, 2)
+        _table(f, "UNICODE_NFC_UNSAFE", unsafe, 2)
+        _table(f, "UNICODE_DECOMPOSITIONS", decompositions, 3)
+        _table(f, "UNICODE_DECOMPOSITION_POOL", pool, 1)
+        _table(f, "UNICODE_COMPOSITIONS", compositions, 3)
 
 
 if __name__ == "__main__":
