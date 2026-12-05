@@ -215,6 +215,9 @@ typedef struct {
     // SentencePiece-style: vocab entries with a U+2581 after another char, and that char's end in each.
     uint32_t* cross_ids; uint32_t* cross_at; int n_cross;
     long n_spm_unsafe;  // no U+2581 entry, or a spanning entry built from a byte fallback token: the split is unsound
+    // Entries spanning a char boundary next to an ASCII non-letter, by the byte pair there; used when no merge builds
+    // a byte fallback name.
+    uint32_t *pair_start, *pair_ids, *pair_at; int fine_split;
     void* workers[256];  // per-thread caches, kept across calls
     pthread_mutex_t lock;
 } Tok;
@@ -415,6 +418,41 @@ static void load_merges(Tok* t, const char* merges, size_t vocab_count, int thre
     t->merges_close = c[n - 1].next - merges;
 }
 
+// A text byte next to which the SentencePiece-style word may split: ASCII, not a letter.
+static inline int cut_byte(uint8_t c) { return c < 0x80 && !((c | 32) >= 'a' && (c | 32) <= 'z'); }
+#define PAIR_LIMIT 8  // a boundary whose byte pair more entries span stays whole
+
+// Every char boundary inside a vocab entry with a cut_byte on either side, by the byte pair there (pair_start holds
+// 65,537 offsets into pair_ids and pair_at). A merge that takes a byte fallback token builds a name such as <0x0A>;
+// with none, every merge builds text, and none joins the two sides of a text boundary that no entry of its byte pair
+// spans in place.
+static void index_pair_spans(Tok* t) {
+    t->fine_split = 1;
+    for (long r = 0; r < t->n_merges && t->fine_split; ++r) {
+        int32_t im = t->merge_result[r];
+        if (im >= 0 && has_fallback_name(t->vocab.arena.p + t->vocab.off[im], t->vocab.len[im])) t->fine_split = 0;
+    }
+    uint32_t* start = t->pair_start = calloc(65537, 4);
+    uint32_t* fill = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t id = 0; id <= t->max_id; ++id) {
+            const uint8_t* k = t->vocab.arena.p + t->vocab.off[id];
+            for (uint32_t j = 1; j < t->vocab.len[id]; ++j) {
+                if ((k[j] & 0xC0) == 0x80 || !(cut_byte(k[j]) || cut_byte(k[j - 1]))) continue;
+                unsigned b = (unsigned)k[j - 1] << 8 | k[j];
+                if (!pass) { ++start[b + 1]; continue; }
+                uint32_t e = fill[b]++;
+                t->pair_ids[e] = id; t->pair_at[e] = j;
+            }
+        }
+        if (pass) break;
+        for (int b = 1; b <= 65536; ++b) start[b] += start[b - 1];
+        t->pair_ids = malloc((size_t)start[65536] * 4 + 4); t->pair_at = malloc((size_t)start[65536] * 4 + 4);
+        fill = malloc(65536 * 4); memcpy(fill, start, 65536 * 4);
+    }
+    free(fill);
+}
+
 // ---------------------------------------------------------------- load
 // vocab: the model's "vocab" object (on its '{'); merges: its "merges" array (on its '['). Added tokens come as
 // raw bytes back to back (special_offsets has special_count + 1 entries). The caller checks bpe_stat before use.
@@ -498,6 +536,7 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
         }
     if (split == SPLIT_NONE) t->n_spm_unsafe += table_find(&t->vocab, (const uint8_t*)"\xE2\x96\x81", 3) < 0;
     load_merges(t, merges, count, threads);
+    if (split == SPLIT_NONE) index_pair_spans(t);
     free(key.p); free(raw.p);
     return t;
 }
@@ -981,16 +1020,31 @@ static const uint8_t* normalize(Worker* w, const uint8_t* s, size_t* len) {
     return o->p;
 }
 
-// SentencePiece-style, the whole segment is one BPE word. No merge can join the chars on either side of the start of a
-// U+2581 run unless a spanning vocab entry occurs there, so the word splits at every other such start and its parts
-// encode (and cache) as pieces, as they would in place.
+// Whether an entry of the byte pair at i occurs across byte i of p[0, n), or the pair has too many to check.
+static int spans_pair(const Tok* t, const uint8_t* p, size_t n, size_t i) {
+    unsigned b = (unsigned)p[i - 1] << 8 | p[i];
+    uint32_t s = t->pair_start[b], e = t->pair_start[b + 1];
+    if (e - s > PAIR_LIMIT) return 1;
+    for (; s < e; ++s) {
+        uint32_t id = t->pair_ids[s], at = t->pair_at[s], len = t->vocab.len[id];
+        if (i >= at && i - at + len <= n && !memcmp(p + i - at, t->vocab.arena.p + t->vocab.off[id], len)) return 1;
+    }
+    return 0;
+}
+
+// SentencePiece-style, the whole segment is one BPE word. No merge joins the chars on either side of a point that no
+// vocab entry spans in place, so the word splits there and its parts encode (and cache) as pieces, as they would in
+// place: at the start of each U+2581 run, and next to ASCII non-letters where pair_start lists few entries.
 static void encode_spm(Worker* w, const uint8_t* p, size_t n) {
+    const Tok* t = w->t;
     size_t start = 0;
-    for (size_t i = 1; i + 3 <= n; ++i) {
-        const uint8_t* q = memchr(p + i, 0xE2, n - i);
-        if (!q || (size_t)(q - p) + 3 > n) break;
-        i = (size_t)(q - p);
-        if (is_lower_block(p + i) && !(i >= 3 && is_lower_block(p + i - 3)) && !spans_cross(w->t, p, n, i)) {
+    for (size_t i = 1; i < n; ++i) {
+        int cut;
+        if (p[i] == 0xE2 && i + 3 <= n && is_lower_block(p + i))
+            cut = !(i >= 3 && is_lower_block(p + i - 3)) && !spans_cross(t, p, n, i);
+        else
+            cut = t->fine_split && (cut_byte(p[i]) || cut_byte(p[i - 1])) && (p[i] & 0xC0) != 0x80 && !spans_pair(t, p, n, i);
+        if (cut) {
             encode_piece(w, p + start, i - start, n - start);
             start = i;
         }
@@ -1180,6 +1234,7 @@ void bpe_free(void* h) {
     }
     huge_free(t->short_slots, (t->short_mask + 1) * sizeof(ShortSlot)); huge_free(t->merges, (t->merge_mask + 1) * sizeof(MergeSlot));
     free(t->merge_spans); free(t->merge_result); free(t->cross_ids); free(t->cross_at);
+    free(t->pair_start); free(t->pair_ids); free(t->pair_at);
     pthread_mutex_destroy(&t->lock);
     free(t);
 }
