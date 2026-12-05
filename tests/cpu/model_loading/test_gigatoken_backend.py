@@ -129,6 +129,25 @@ def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_p
         _file_tokenizer(tmp_path)
 
 
+def test_a_failed_native_load_ends_the_waiting_reference_child(tmp_path, monkeypatch):
+    """The child starts before the native load and waits for its snapshot; a load that raises must not leave the
+    caller waiting on it."""
+    pytest.importorskip("gigatoken")
+    revision = PINNED_REVISIONS[MISTRAL3_119B_MOE]
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        cached = try_to_load_from_cache(MISTRAL3_119B_MOE, name, revision=revision)
+        assert isinstance(cached, str)
+        shutil.copyfile(cached, tmp_path / name)
+    monkeypatch.setattr(tf, "is_mistral_common_available", lambda: False)
+
+    def fail(payload):
+        raise MemoryError("native load")
+
+    monkeypatch.setattr(tf, "load_byte_level_bpe", fail)
+    with pytest.raises(MemoryError, match="native load"):
+        _file_tokenizer(tmp_path)
+
+
 def _file_tokenizer(directory):
     with open_file_document_tokenizer(str(directory)) as tokenizer:
         return tokenizer
