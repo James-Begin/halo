@@ -71,7 +71,7 @@ _POINTER = ctypes.c_void_p
 _SIGNATURES = {
     "bpe_load": (
         _POINTER,
-        [_POINTER, _POINTER, ctypes.c_int, ctypes.c_int, ctypes.c_int, _POINTER, _POINTER, _POINTER, ctypes.c_int],
+        [_POINTER, _POINTER, *[ctypes.c_int] * 3, _POINTER, _POINTER, _POINTER, ctypes.c_int, ctypes.c_int],
     ),
     "bpe_stat": (ctypes.c_long, [_POINTER, ctypes.c_int]),
     "bpe_merges_within": (ctypes.c_int64, [_POINTER, _POINTER, ctypes.c_int64, _POINTER, _POINTER]),
@@ -223,6 +223,7 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
         special_offsets.ctypes.data,
         special_ids.ctypes.data,
         len(added),
+        available_cpu_count(),
     )
     vocab_entries = library.bpe_stat(handle, 0)
     tokenizer = ByteLevelBPE(
