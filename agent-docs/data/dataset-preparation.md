@@ -286,8 +286,10 @@ A byte-level BPE file that splits on the Tekken regex (Mistral, Nemotron) or the
 Glimmer) with no normalizer loads into Halo's own C encoder instead of Gigatoken
 (`halo/model_loading/byte_level_bpe.py`, `csrc/byte_level_bpe.c`). Its loader reads the vocabulary and merges in 75 to
 90 ms where Gigatoken's `from_json` holds the GIL for 250 to 570 ms. Any other file, or a host without a C compiler,
-keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0` turns it off. `unicode_classes.h` holds the image's Unicode 15.0 classes;
-`csrc/generate_unicode_classes.py` rewrites it.
+keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0` turns it off. The Hugging Face check of this encoder builds the file with only
+the merges whose result occurs in its probe texts (`ByteLevelBPE.reference_payload`): BPE merges only tokens that sit
+side by side in a piece, so the probes encode as with every merge, in 130 to 220 ms instead of 0.4 to 0.6 s.
+`unicode_classes.h` holds the image's Unicode 15.0 classes; `csrc/generate_unicode_classes.py` rewrites it.
 
 Under `HALO_RAW_TEXT_GIGATOKEN` the best-fit decreasing packer (`halo/data/pipeline/document_packing.py`) runs its layout and EOS
 gather in `csrc/document_packing.c` instead of 1.4 ms of Python per 1,000 documents, and keeps the Python path where no
