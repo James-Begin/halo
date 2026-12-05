@@ -1,7 +1,8 @@
 // Byte-level BPE for raw-document bakes (byte_level_bpe.py): the Tekken split regex of Mistral and Nemotron
 // tokenizer.json files, the o200k one of gpt-oss and its kin or Qwen's, an optional NFC normalizer, ByteLevel without
 // its own regex, optional ignore_merges, and added tokens matched leftmost-longest before the split, as Hugging Face
-// Tokenizers does. Plain C and pthreads, compiled at import.
+// Tokenizers does. It also encodes SentencePiece-style BPE files (Gemma): spaces replaced by U+2581, no split, raw
+// UTF-8 vocabulary with byte fallback. Plain C and pthreads, compiled at import.
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -24,7 +25,7 @@ enum { C_LU = 1, C_LL = 2, C_LT = 4, C_LM = 8, C_LO = 16, C_M = 32, C_N = 64, C_
 #define F_APOS 0x800
 // Bits 12-14: which letter of a contraction suffix ('s|'t|'re|'ve|'m|'ll|'d, any case) a char can be.
 enum { K_STMD = 1, K_R, K_E, K_V, K_L };
-enum { SPLIT_TEKKEN, SPLIT_O200K, SPLIT_QWEN };
+enum { SPLIT_TEKKEN, SPLIT_O200K, SPLIT_QWEN, SPLIT_NONE };  // SPLIT_NONE: SentencePiece-style
 #define KIND(fl) ((fl) >> 12 & 7)
 enum { A_UP = 1, A_LO = 2, A_DIG = 4, A_WS = 8, A_CRLF = 16, A_PUNCT = 32, A_HI = 64 };
 #define A_LET (A_UP | A_LO)
@@ -118,6 +119,24 @@ static inline uint64_t pack8(const uint8_t* p, size_t m, size_t avail) {
     return k;
 }
 
+static inline uint32_t utf8_at(const uint8_t* s, size_t len, size_t i, size_t* l) {
+    uint32_t c = s[i];
+    size_t m = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    if (i + m > len) m = 1;
+    if (m == 2) c = (c & 31) << 6 | (s[i + 1] & 63);
+    else if (m == 3) c = (c & 15) << 12 | (s[i + 1] & 63) << 6 | (s[i + 2] & 63);
+    else if (m == 4) c = (c & 7) << 18 | (s[i + 1] & 63) << 12 | (s[i + 2] & 63) << 6 | (s[i + 3] & 63);
+    *l = m;
+    return c;
+}
+// U+2581 LOWER ONE EIGHTH BLOCK, SentencePiece's space, at p.
+static inline int is_lower_block(const uint8_t* p) { return p[0] == 0xE2 && p[1] == 0x96 && p[2] == 0x81; }
+// Whether a SentencePiece entry holds a byte fallback name such as <0x0A>: merges of those build no text substring.
+static int has_fallback_name(const uint8_t* k, size_t n) {
+    for (size_t q = 0; q + 3 <= n; ++q) if (!memcmp(k + q, "<0x", 3)) return 1;
+    return 0;
+}
+
 typedef struct { uint8_t* p; size_t n, cap; } Buf;
 static inline void bput(Buf* b, const void* s, size_t n) {
     if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = (uint8_t*)realloc(b->p, b->cap); }
@@ -177,6 +196,9 @@ typedef struct {
     int64_t* merge_spans;       // per rank: start, end of its JSON entry from the merges array's '['
     int32_t* merge_result;      // per rank: the merged id, -1 when unresolved
     int64_t merges_close;       // offset of the merges array's ']'
+    // SentencePiece-style: vocab entries with a U+2581 after another char, and that char's end in each.
+    uint32_t* cross_ids; uint32_t* cross_at; int n_cross;
+    long n_spm_unsafe;  // no U+2581 entry, or a spanning entry built from a byte fallback token: the split is unsound
     void* workers[256];  // per-thread caches, kept across calls
     pthread_mutex_t lock;
 } Tok;
@@ -289,7 +311,8 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
         parse_string(&p, &key);
         skip_space(&p); ++p; skip_space(&p);
         long id = strtol(p, (char**)&p, 10);
-        if (!to_raw(&key, &raw)) { ++t->n_outside_alphabet; raw.n = 0; bput(&raw, key.p, key.n); }
+        if (split == SPLIT_NONE) { raw.n = 0; bput(&raw, key.p, key.n); }
+        else if (!to_raw(&key, &raw)) { ++t->n_outside_alphabet; raw.n = 0; bput(&raw, key.p, key.n); }
         if (count == cap) { cap *= 2; offs = realloc(offs, cap * 4); lens = realloc(lens, cap * 4); ids = realloc(ids, cap * 4); }
         offs[count] = (uint32_t)t->vocab.arena.n; lens[count] = (uint32_t)raw.n; ids[count] = (uint32_t)id; ++count;
         if ((uint32_t)id > max_id) max_id = (uint32_t)id;
@@ -311,7 +334,23 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
             else if (t->short_slots[j].key == k && t->short_slots[j].len == m) break;
     }
     free(offs); free(lens); free(ids);
-    for (int b = 0; b < 256; ++b) { uint8_t c = (uint8_t)b; t->byte_id[b] = table_find(&t->vocab, &c, 1); }
+    for (int b = 0; b < 256; ++b) {  // byte-level ids, or SentencePiece byte fallback tokens <0x00> to <0xFF>
+        char name[8]; uint8_t c = (uint8_t)b;
+        static const char hex[] = "0123456789ABCDEF";
+        memcpy(name, "<0x", 3); name[3] = hex[b >> 4]; name[4] = hex[b & 15]; name[5] = '>';
+        t->byte_id[b] = split == SPLIT_NONE ? table_find(&t->vocab, (const uint8_t*)name, 6) : table_find(&t->vocab, &c, 1);
+    }
+    if (split == SPLIT_NONE)  // entries a merge could build across the start of a U+2581 run
+        for (uint32_t id = 0; id <= max_id; ++id) {
+            const uint8_t* k = t->vocab.arena.p + t->vocab.off[id]; uint32_t n = t->vocab.len[id];
+            for (uint32_t j = 1; j + 3 <= n; ++j)
+                if (is_lower_block(k + j) && !(j >= 3 && is_lower_block(k + j - 3))) {
+                    t->cross_ids = realloc(t->cross_ids, (t->n_cross + 1) * 4); t->cross_at = realloc(t->cross_at, (t->n_cross + 1) * 4);
+                    t->cross_ids[t->n_cross] = id; t->cross_at[t->n_cross] = j; ++t->n_cross;
+                    t->n_spm_unsafe += has_fallback_name(k, n);
+                }
+        }
+    if (split == SPLIT_NONE) t->n_spm_unsafe += table_find(&t->vocab, (const uint8_t*)"\xE2\x96\x81", 3) < 0;
     p = merges + 1;
     skip_space(&p);
     size_t merge_cap = 16; while (merge_cap < count * 4) merge_cap <<= 1;
@@ -339,7 +378,8 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
             a.n = 0; bput(&a, ab.p, sp - ab.p); b.n = 0; bput(&b, sp + 1, ab.n - (sp - ab.p) - 1);
         }
         t->merge_spans[2 * rank + 1] = p - merges;
-        int ok = to_raw(&a, &ra) && to_raw(&b, &rb);
+        int ok = split == SPLIT_NONE ? (ra.n = 0, bput(&ra, a.p, a.n), rb.n = 0, bput(&rb, b.p, b.n), 1)
+                                     : to_raw(&a, &ra) && to_raw(&b, &rb);
         int32_t ia = ok ? table_find(&t->vocab, ra.p, ra.n) : -1, ib = ok ? table_find(&t->vocab, rb.p, rb.n) : -1;
         ab.n = 0; bput(&ab, ra.p, ra.n); bput(&ab, rb.p, rb.n);
         int32_t im = ok ? table_find(&t->vocab, ab.p, ab.n) : -1;
@@ -362,35 +402,15 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
 }
 
 // 0 vocab entries, 1 merges, 2 merges whose parts or result are not in the vocab, 3 vocab entries outside the
-// byte-level alphabet, 4 added tokens, 5 bytes with no vocab entry.
+// byte-level alphabet, 4 added tokens, 5 bytes with no vocab entry (no byte fallback token when SentencePiece-style),
+// 6 vocab entries that span the start of a U+2581 run, 7 reasons the SentencePiece-style word split is unsound.
 long bpe_stat(void* h, int which) {
     Tok* t = (Tok*)h;
     switch (which) {
         case 0: return t->n_vocab; case 1: return t->n_merges; case 2: return t->n_unresolved;
-        case 3: return t->n_outside_alphabet; case 4: return t->n_special;
+        case 3: return t->n_outside_alphabet; case 4: return t->n_special; case 6: return t->n_cross; case 7: return t->n_spm_unsafe;
         default: { long m = 0; for (int b = 0; b < 256; ++b) m += t->byte_id[b] < 0; return m; }
     }
-}
-
-// The JSON spans (start, end from the merges array's '[') of the merges whose result occurs in text[0, len), in rank
-// order, and the offset of the array's ']' after them; returns their count. BPE only tries to merge two tokens that sit
-// side by side in a piece, so these are the only merges an encode of that text can use.
-int64_t bpe_merges_within(void* h, const uint8_t* text, int64_t len, int64_t* spans, int64_t* close) {
-    Tok* t = (Tok*)h;
-    uint8_t* seen = calloc(t->max_id + 1, 1);
-    for (int64_t i = 0; i < len; ++i)
-        for (int64_t l = 1; l <= t->max_len && i + l <= len; ++l) {
-            int32_t id = table_find(&t->vocab, text + i, (size_t)l);
-            if (id >= 0) seen[id] = 1;
-        }
-    int64_t n = 0;
-    for (long r = 0; r < t->n_merges; ++r)
-        if (t->merge_result[r] >= 0 && seen[t->merge_result[r]]) {
-            spans[2 * n] = t->merge_spans[2 * r]; spans[2 * n + 1] = t->merge_spans[2 * r + 1]; ++n;
-        }
-    *close = t->merges_close;
-    free(seen);
-    return n;
 }
 
 // ---------------------------------------------------------------- per-thread worker
@@ -470,7 +490,14 @@ static void merge_piece(Worker* w, const uint8_t* s, size_t m) {
     ensure_ids(w, m + 1);
     int32_t* ids = w->ids;
     size_t n = 0;
-    for (size_t i = 0; i < m; ++i) { int32_t b = t->byte_id[s[i]]; if (b >= 0) ids[n++] = b; }
+    if (t->split == SPLIT_NONE)  // a vocab entry per char, else byte fallback tokens for its bytes
+        for (size_t i = 0, l; i < m; i += l) {
+            utf8_at(s, m, i, &l);
+            int32_t id = short_find(t, pack8(s + i, l, m - i), (uint32_t)l);
+            if (id >= 0) ids[n++] = id;
+            else for (size_t k = 0; k < l; ++k) ids[n++] = t->byte_id[s[i + k]];
+        }
+    else for (size_t i = 0; i < m; ++i) { int32_t b = t->byte_id[s[i]]; if (b >= 0) ids[n++] = b; }
     uint64_t v;
     if (n <= 64) {  // the rank of every adjacent pair in an array; a merge refreshes its two neighbours
         uint64_t pr[64];
@@ -752,16 +779,6 @@ static void encode_segment(Worker* w, const uint8_t* s, size_t len) {
 }
 
 // ---------------------------------------------------------------- NFC
-static inline uint32_t utf8_at(const uint8_t* s, size_t len, size_t i, size_t* l) {
-    uint32_t c = s[i];
-    size_t m = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-    if (i + m > len) m = 1;
-    if (m == 2) c = (c & 31) << 6 | (s[i + 1] & 63);
-    else if (m == 3) c = (c & 15) << 12 | (s[i + 1] & 63) << 6 | (s[i + 2] & 63);
-    else if (m == 4) c = (c & 7) << 18 | (s[i + 1] & 63) << 12 | (s[i + 2] & 63) << 6 | (s[i + 3] & 63);
-    *l = m;
-    return c;
-}
 
 // NFC's quick check: 1 when s[0, len) is NFC as it is, 0 when it may not be.
 static int nfc_quick_yes(const uint8_t* s, size_t len) {
@@ -845,11 +862,85 @@ static void nfc(Worker* w, const uint8_t* s, size_t len) {
     for (size_t i = 0; i < out; ++i) put_utf8(&w->norm, c[i]);
 }
 
+// Whether a vocab entry that spans the start of a U+2581 run occurs across byte i of p[0, n).
+static int spans_cross(const Tok* t, const uint8_t* p, size_t n, size_t i) {
+    for (int c = 0; c < t->n_cross; ++c) {
+        uint32_t id = t->cross_ids[c], at = t->cross_at[c], len = t->vocab.len[id];
+        if (i >= at && i - at + len <= n && !memcmp(p + i - at, t->vocab.arena.p + t->vocab.off[id], len)) return 1;
+    }
+    return 0;
+}
+
+// A segment as the tokenizer's normalizer leaves it: spaces as U+2581 for SentencePiece-style files, NFC when the
+// tokenizer has it and the text may not be NFC already.
+static const uint8_t* normalize(Worker* w, const uint8_t* s, size_t* len) {
+    Buf* o = &w->norm;
+    if (w->t->split == SPLIT_NONE) {
+        o->n = 0;
+        for (size_t i = 0; i < *len;) {
+            const uint8_t* sp = memchr(s + i, ' ', *len - i);
+            size_t e = sp ? (size_t)(sp - s) : *len;
+            bput(o, s + i, e - i);
+            if (sp) { bput(o, "\xE2\x96\x81", 3); ++e; }
+            i = e;
+        }
+    } else if (w->t->nfc && *len && !nfc_quick_yes(s, *len)) nfc(w, s, *len);
+    else return s;
+    *len = o->n;
+    return o->p;
+}
+
+// SentencePiece-style, the whole segment is one BPE word. No merge can join the chars on either side of the start of a
+// U+2581 run unless a spanning vocab entry occurs there, so the word splits at every other such start and its parts
+// encode (and cache) as pieces, as they would in place.
+static void encode_spm(Worker* w, const uint8_t* p, size_t n) {
+    size_t start = 0;
+    for (size_t i = 1; i + 3 <= n; ++i) {
+        const uint8_t* q = memchr(p + i, 0xE2, n - i);
+        if (!q || (size_t)(q - p) + 3 > n) break;
+        i = (size_t)(q - p);
+        if (is_lower_block(p + i) && !(i >= 3 && is_lower_block(p + i - 3)) && !spans_cross(w->t, p, n, i)) {
+            encode_piece(w, p + start, i - start, n - start);
+            start = i;
+        }
+    }
+    if (n > start) encode_piece(w, p + start, n - start, n - start);
+}
+
 // A segment between added tokens: normalized first when the tokenizer has NFC and the text may not be NFC already.
 static void encode_text(Worker* w, const uint8_t* s, size_t len) {
-    if (w->t->nfc && len && !nfc_quick_yes(s, len)) { nfc(w, s, len); s = w->norm.p; len = w->norm.n; }
-    encode_segment(w, s, len);
+    s = normalize(w, s, &len);
+    if (w->t->split == SPLIT_NONE) encode_spm(w, s, len);
+    else encode_segment(w, s, len);
 }
+
+// The JSON spans (start, end from the merges array's '[') of the merges whose result occurs in the normalized
+// text[0, len), in rank order, and the offset of the array's ']' after them; returns their count. BPE only tries to merge
+// two tokens that sit side by side in a piece, so these are the only merges an encode of that text can use.
+int64_t bpe_merges_within(void* h, const uint8_t* text, int64_t len, int64_t* spans, int64_t* close) {
+    Tok* t = (Tok*)h;
+    Worker* w = worker_new(t);
+    size_t m = (size_t)len;
+    const uint8_t* s = normalize(w, text, &m);
+    uint8_t* seen = calloc(t->max_id + 1, 1);
+    for (size_t i = 0; i < m; ++i)
+        for (size_t l = 1; l <= (size_t)t->max_len && i + l <= m; ++l) {
+            int32_t id = table_find(&t->vocab, s + i, l);
+            if (id >= 0) seen[id] = 1;
+        }
+    if (t->split == SPLIT_NONE)  // entries built from byte fallback tokens are no substring of any text
+        for (uint32_t id = 0; id <= t->max_id; ++id)
+            seen[id] |= has_fallback_name(t->vocab.arena.p + t->vocab.off[id], t->vocab.len[id]);
+    int64_t n = 0;
+    for (long r = 0; r < t->n_merges; ++r)
+        if (t->merge_result[r] >= 0 && seen[t->merge_result[r]]) {
+            spans[2 * n] = t->merge_spans[2 * r]; spans[2 * n + 1] = t->merge_spans[2 * r + 1]; ++n;
+        }
+    *close = t->merges_close;
+    free(seen); worker_free(w);
+    return n;
+}
+
 
 // The longest added token at s[q], or -1; its length in *l.
 static inline int32_t special_at(const Tok* t, const uint8_t* s, size_t len, size_t q, size_t* l) {
@@ -993,7 +1084,7 @@ void bpe_free(void* h) {
     for (int i = 0; i < 256; ++i) if (t->workers[i]) worker_free((Worker*)t->workers[i]);
     Table* tables[2] = {&t->vocab, &t->special};
     for (int i = 0; i < 2; ++i) { free(tables[i]->arena.p); free(tables[i]->off); free(tables[i]->len); free(tables[i]->slots); }
-    free(t->short_slots); free(t->merges); free(t->merge_spans); free(t->merge_result);
+    free(t->short_slots); free(t->merges); free(t->merge_spans); free(t->merge_result); free(t->cross_ids); free(t->cross_at);
     pthread_mutex_destroy(&t->lock);
     free(t);
 }
