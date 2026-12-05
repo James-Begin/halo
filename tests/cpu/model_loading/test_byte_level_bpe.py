@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Halo's C byte-level BPE against Hugging Face Tokenizers: a small Tekken-split BPE trained here, adversarial and
-random strings through every encode path, the files it must refuse, and the generated Unicode table."""
+"""Halo's C byte-level BPE against Hugging Face Tokenizers: small Tekken- and o200k-split BPEs trained here, adversarial
+and random strings through every encode path, the files it must refuse, and the generated Unicode table."""
 
 import json
 import random
@@ -11,7 +11,7 @@ import unicodedata
 import awkward as ak
 import pyarrow as pa
 import pytest
-from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers, processors, trainers
 
 from halo.model_loading import byte_level_bpe as bpe
 
@@ -34,12 +34,16 @@ PROBES = [
     "\t  　x",
     "\x85   x\x0b\x0c",
     "don't DON'T",
+    "it's IT'S It'S we're WE'Re they've I'm we'll he'd x'ſ xſ'ſ 'll 's'",
+    "a' a'r a'v a're a've a'l a'll a'lL a'x a'ſt a'é ab'\u0301s",
+    "café's naïve'S ǅ're Ab'D 1's _'s",
     "a//b///\n/",
     "-----====\n",
     "́abc",
     "ǅungla ǅUNGLA",
     "ABCdef ABC abc aBC",
     "1234567890",
+    "1 12 123 1234 12345 1234567 12٣4 ١٢٣٤٥ 12\u0301",
     "\U0001d400\U0001d41a \U00010400\U00010428",
     "\U0002ebf0\U0002ebf0 \U00031350z",
     "😀😀 a",
@@ -51,14 +55,14 @@ PROBES = [
     "x" * 5000 + "!",
     "\n" * 40 + " " * 40 + "y",
 ]
-POOL = "aZ09 \t\n\r/.-_'\"<>[]sSINTéÉ́̀东 　\U0001f600ǅ٣ \x85"
+POOL = "aZ09 \t\n\r/.-_'\"<>[]sSINTéÉ́̀东 　\U0001f600ǅ٣ \x85ſrRvVlLdDmMtTeE"
 
 
-def _train(ignore_merges: bool) -> Tokenizer:
+def _train(ignore_merges: bool, split: str = bpe.TEKKEN_SPLIT) -> Tokenizer:
     tokenizer = Tokenizer(models.BPE(ignore_merges=ignore_merges))
     tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
         [
-            pre_tokenizers.Split(Regex(bpe.TEKKEN_SPLIT), behavior="isolated"),
+            pre_tokenizers.Split(Regex(split), behavior="isolated"),
             pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
         ]
     )
@@ -69,6 +73,10 @@ def _train(ignore_merges: bool) -> Tokenizer:
     tokenizer.train_from_iterator(CORPUS * 20, trainer)
     tokenizer.add_special_tokens(SPECIALS)
     tokenizer.add_tokens([AddedToken("zz", normalized=False)])
+    if split == bpe.O200K_SPLIT:  # as Muse Glimmer's file has it; raw-document encodes leave it out
+        tokenizer.post_processor = processors.TemplateProcessing(
+            single="<s> $A", special_tokens=[("<s>", tokenizer.token_to_id("<s>"))]
+        )
     return tokenizer
 
 
@@ -89,9 +97,10 @@ def _random_texts(count: int) -> list[str]:
     return ["".join(rng.choice(POOL) for _ in range(rng.randint(0, 60))) for _ in range(count)]
 
 
+@pytest.mark.parametrize("split", [bpe.TEKKEN_SPLIT, bpe.O200K_SPLIT], ids=["tekken", "o200k"])
 @pytest.mark.parametrize("ignore_merges", [True, False])
-def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges):
-    reference = _train(ignore_merges)
+def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges, split):
+    reference = _train(ignore_merges, split)
     tokenizer = bpe.load_byte_level_bpe(reference.to_str().encode())
     assert tokenizer is not None
     assert tokenizer.vocab_size == reference.get_vocab_size()
