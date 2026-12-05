@@ -168,6 +168,32 @@ def test_reference_payload_encodes_its_texts_as_the_whole_file_does(compiled, sp
     assert [encoding.ids for encoding in trimmed.encode_batch(texts, add_special_tokens=False)] == expected
 
 
+def test_merges_whose_strings_look_like_entry_boundaries_load_alike(compiled):
+    """Chunks of the merges array are parsed in parallel from guessed entry starts; strings holding '],[' and '","'
+    put those guesses inside strings, and the encoder must still load every merge at its rank."""
+    document = json.loads(_train_sentencepiece(False).to_str())
+    vocab, merges = document["model"]["vocab"], document["model"]["merges"]
+    for prefix in ("],[", '","'):
+        for char in prefix:
+            vocab.setdefault(char, len(vocab))
+        token = prefix[0]
+        for char in (prefix * 120)[1:]:  # most of the array's bytes, so most guesses land in these strings
+            vocab.setdefault(char, len(vocab))
+            merges.append([token, char])
+            token += char
+            vocab.setdefault(token, len(vocab))
+    for form in ("list", "string"):
+        if form == "string":
+            document["model"]["merges"] = [" ".join(pair) for pair in merges if " " not in "".join(pair)]
+        payload = json.dumps(document, indent=1).encode()
+        reference = Tokenizer.from_buffer(payload)
+        tokenizer = bpe.load_byte_level_bpe(payload)
+        assert tokenizer is not None
+        texts = ["],[" * 120, '","' * 50 + " a],[],", '"],["' * 9, *PROBES[:12]]
+        expected = [encoding.ids for encoding in reference.encode_batch(texts, add_special_tokens=False)]
+        assert tokenizer.encode_batch(texts).to_list() == expected
+
+
 def _variant(edit, split: str = bpe.TEKKEN_SPLIT) -> bytes:
     document = json.loads(_train(True, split).to_str())
     edit(document)
