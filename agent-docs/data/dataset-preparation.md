@@ -281,12 +281,17 @@ multiple Python workers. Plain local `tokenizer.json` assets load directly, and 
 Hugging Face Tokenizers before the bake is published; tokenizer overrides or a selected Tekken backend use
 Transformers.
 
-A byte-level BPE file that splits on the Tekken regex with no normalizer (Mistral, Nemotron) loads into
-Halo's own C encoder instead of Gigatoken (`halo/model_loading/byte_level_bpe.py`): the import starts `gcc` on
-`csrc/byte_level_bpe.c` in the background, into a fresh temporary directory per launch, and its loader reads the
-vocabulary and merges in about 75 ms where Gigatoken's `from_json` holds the GIL for 250 ms or more. Any other file, or
-a host without a C compiler, keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0` turns it off. `unicode_classes.h` holds the
-image's Unicode 15.0 classes; `csrc/generate_unicode_classes.py` rewrites it.
+A byte-level BPE file that splits on the Tekken regex with no normalizer (Mistral, Nemotron) loads into Halo's own C
+encoder instead of Gigatoken (`halo/model_loading/byte_level_bpe.py`, `csrc/byte_level_bpe.c`). Its loader reads the
+vocabulary and merges in about 75 ms where Gigatoken's `from_json` holds the GIL for 250 ms or more. Any other file, or a
+host without a C compiler, keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0` turns it off. `unicode_classes.h` holds the image's
+Unicode 15.0 classes; `csrc/generate_unicode_classes.py` rewrites it.
+
+Under `HALO_RAW_TEXT_GIGATOKEN` the best-fit decreasing packer (`halo/data/pipeline/document_packing.py`) runs its layout and EOS
+gather in `csrc/document_packing.c` instead of 1.4 ms of Python per 1,000 documents, and keeps the Python path where no
+compiler exists. Both C files build through `LaunchLibrary` (`halo/kernels/launch_library.py`): the compiler runs in the
+background from import into a fresh temporary directory and the library loads on first use, so no launch reuses
+another's library.
 
 Best-fit decreasing packing copies token spans after ordering and truncation, then adds EOS where it
 fits. Only the packed rows pass through scratch, and when they fit in one output shard the artifact reuses that
