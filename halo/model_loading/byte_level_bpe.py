@@ -1,17 +1,12 @@
 """Halo's byte-level BPE encoder (``csrc/byte_level_bpe.c``) for raw-text bakes of tokenizer.json files that split on
-the Tekken regex. Under ``HALO_RAW_TEXT_GIGATOKEN`` the source compiles at import, in the background, into a fresh
-temporary directory; the object it loads mirrors the Gigatoken calls ``encode_gigatoken_documents`` makes."""
+the Tekken regex. Under ``HALO_RAW_TEXT_GIGATOKEN`` the source compiles in the background from import
+(``LaunchLibrary``); the object it loads mirrors the Gigatoken calls ``encode_gigatoken_documents`` makes."""
 
 from __future__ import annotations
 
 import ctypes
-import functools
 import json
-import logging
 import re
-import shutil
-import subprocess
-import tempfile
 from pathlib import Path
 
 import awkward as ak
@@ -20,8 +15,7 @@ import pyarrow as pa
 
 from halo.env import env_flag
 from halo.hardware import available_cpu_count
-
-logger = logging.getLogger(__name__)
+from halo.kernels.launch_library import LaunchLibrary
 
 TEKKEN_SPLIT = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
@@ -51,45 +45,26 @@ _MODEL_HEAD = {
 _ADDED_TOKEN_FLAGS = ("single_word", "lstrip", "rstrip", "normalized")
 
 
-def _start_build() -> tuple[subprocess.Popen, Path] | None:
+_POINTER = ctypes.c_void_p
+_SIGNATURES = {
+    "bpe_load": (_POINTER, [_POINTER, _POINTER, ctypes.c_int, _POINTER, _POINTER, _POINTER, ctypes.c_int]),
+    "bpe_stat": (ctypes.c_long, [_POINTER, ctypes.c_int]),
+    "bpe_encode": (_POINTER, [_POINTER, _POINTER, _POINTER, ctypes.c_int64, ctypes.c_int]),
+    "bpe_result_total": (ctypes.c_int64, [_POINTER]),
+    "bpe_result_copy": (None, [_POINTER, _POINTER, _POINTER, ctypes.c_int]),
+    "bpe_result_free": (None, [_POINTER]),
+    "bpe_free": (None, [_POINTER]),
+}
+
+
+def _start_build() -> LaunchLibrary | None:
     if not env_flag("HALO_RAW_TEXT_GIGATOKEN") or not env_flag("HALO_BYTE_LEVEL_BPE", default=True):
         return None
-    compiler = shutil.which("gcc") or shutil.which("cc")
-    if compiler is None:
-        logger.warning("No C compiler on PATH: raw-text bakes keep Gigatoken (HALO_BYTE_LEVEL_BPE).")
-        return None
-    library = Path(tempfile.mkdtemp(prefix="halo-byte-level-bpe-")) / "byte_level_bpe.so"
-    command = [compiler, "-O3", "-march=native", "-shared", "-fPIC", "-o", str(library), str(_SOURCE), "-lpthread"]
-    return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE), library
+    return LaunchLibrary(_SOURCE, _SIGNATURES)
 
 
-# The compile runs while the rest of the bake imports; a launch never reuses another launch's library.
-_build = _start_build()
-
-
-@functools.cache
-def _library() -> ctypes.CDLL | None:
-    if _build is None:
-        return None
-    process, path = _build
-    _, errors = process.communicate()
-    if process.returncode:
-        raise RuntimeError(f"Compiling byte_level_bpe.c failed ({process.returncode}): {errors.decode()[-2000:]}")
-    library = ctypes.CDLL(str(path))
-    shutil.rmtree(path.parent)
-    pointer = ctypes.c_void_p
-    library.bpe_load.restype = pointer
-    library.bpe_load.argtypes = [pointer, pointer, ctypes.c_int, pointer, pointer, pointer, ctypes.c_int]
-    library.bpe_stat.restype = ctypes.c_long
-    library.bpe_stat.argtypes = [pointer, ctypes.c_int]
-    library.bpe_encode.restype = pointer
-    library.bpe_encode.argtypes = [pointer, pointer, pointer, ctypes.c_int64, ctypes.c_int]
-    library.bpe_result_total.restype = ctypes.c_int64
-    library.bpe_result_total.argtypes = [pointer]
-    library.bpe_result_copy.argtypes = [pointer, pointer, pointer]
-    library.bpe_result_free.argtypes = [pointer]
-    library.bpe_free.argtypes = [pointer]
-    return library
+# The compile runs while the rest of the bake imports.
+_library = _start_build()
 
 
 def _json_prefix(payload: bytes, start: int, end: int) -> dict | None:
@@ -149,7 +124,7 @@ class ByteLevelBPE:
         try:
             tokens = np.empty(self._library.bpe_result_total(result), dtype=np.uint32)
             counts = np.empty(count + 1, dtype=np.int64)
-            self._library.bpe_result_copy(result, tokens.ctypes.data, counts.ctypes.data)
+            self._library.bpe_result_copy(result, tokens.ctypes.data, counts.ctypes.data, threads)
         finally:
             self._library.bpe_result_free(result)
         return tokens, counts
@@ -158,7 +133,7 @@ class ByteLevelBPE:
 def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
     """The tokenizer.json ``payload`` as a ``ByteLevelBPE``, or ``None`` when the encoder is off or does not cover the
     file (another split regex, a normalizer, merges or added tokens it cannot reproduce)."""
-    library = _library()
+    library = _library.load() if _library is not None else None
     model = _MODEL_KEY.search(payload)
     if library is None or model is None:
         return None
