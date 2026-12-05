@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Halo's C byte-level BPE against Hugging Face Tokenizers: a small Tekken-split BPE trained here, adversarial and
+random strings through every encode path, the files it must refuse, and the generated Unicode table."""
+
+import json
+import random
+import subprocess
+import sys
+import unicodedata
+
+import awkward as ak
+import pyarrow as pa
+import pytest
+from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
+
+from halo.model_loading import byte_level_bpe as bpe
+
+CORPUS = [
+    "The quick brown fox jumps over the lazy dog. HTTP/2 and IPv6 addresses like 2001:db8::1 // comments\n",
+    "Ünïcödé ÀBC naïve façade 東京タワー 서울 Привет мир ǅungla ΑΒΓ αβγ 😀🚀 à́b\r\n\r\n",
+    "def f(x):\n\treturn x * 2  # comment\n\n\n   trailing   spaces   \n12345 3.14 -----====\n",
+]
+SPECIALS = ["<s>", "</s>", "[INST]", "[/INST]", "<SPECIAL_10>"]
+PROBES = [
+    "",
+    " ",
+    "<s>[INST]hi</s>",
+    "a<s",
+    "</s",
+    "<s><s>[INST][/INST]",
+    "  \n\n  x",
+    "x   ",
+    "\r\n\r\n",
+    "\t  　x",
+    "\x85   x\x0b\x0c",
+    "don't DON'T",
+    "a//b///\n/",
+    "-----====\n",
+    "́abc",
+    "ǅungla ǅUNGLA",
+    "ABCdef ABC abc aBC",
+    "1234567890",
+    "\U0001d400\U0001d41a \U00010400\U00010428",
+    "\U0002ebf0\U0002ebf0 \U00031350z",
+    "😀😀 a",
+    "日本語テキスト",
+    "zz zzz",
+    "a" * 70,
+    "ab" * 100,
+    " Ünïcödé" * 40,
+    "x" * 5000 + "!",
+    "\n" * 40 + " " * 40 + "y",
+]
+POOL = "aZ09 \t\n\r/.-_'\"<>[]sSINTéÉ́̀东 　\U0001f600ǅ٣ \x85"
+
+
+def _train(ignore_merges: bool) -> Tokenizer:
+    tokenizer = Tokenizer(models.BPE(ignore_merges=ignore_merges))
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(bpe.TEKKEN_SPLIT), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    tokenizer.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=600, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False
+    )
+    tokenizer.train_from_iterator(CORPUS * 20, trainer)
+    tokenizer.add_special_tokens(SPECIALS)
+    tokenizer.add_tokens([AddedToken("zz", normalized=False)])
+    return tokenizer
+
+
+@pytest.fixture(scope="module")
+def monkeypatch_module():
+    with pytest.MonkeyPatch.context() as patch:
+        yield patch
+
+
+@pytest.fixture(scope="module")
+def compiled(monkeypatch_module):
+    monkeypatch_module.setenv("HALO_RAW_TEXT_GIGATOKEN", "1")
+    monkeypatch_module.setattr(bpe, "_build", bpe._start_build())
+    bpe._library.cache_clear()
+    yield
+    bpe._library.cache_clear()
+
+
+def _random_texts(count: int) -> list[str]:
+    rng = random.Random(0)
+    return ["".join(rng.choice(POOL) for _ in range(rng.randint(0, 60))) for _ in range(count)]
+
+
+@pytest.mark.parametrize("ignore_merges", [True, False])
+def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges):
+    reference = _train(ignore_merges)
+    tokenizer = bpe.load_byte_level_bpe(reference.to_str().encode())
+    assert tokenizer is not None
+    assert tokenizer.vocab_size == reference.get_vocab_size()
+    texts = PROBES + CORPUS + _random_texts(3000)
+    expected = [encoding.ids for encoding in reference.encode_batch(texts, add_special_tokens=False)]
+    assert [tokenizer.encode(text).tolist() for text in PROBES] == expected[: len(PROBES)]
+    assert tokenizer.encode_batch(texts, parallel=False).to_list() == expected
+    arrow = pa.array(texts)
+    assert tokenizer.encode_batch(ak.from_arrow(arrow), parallel=True).to_list() == expected
+    sliced = ak.from_arrow(arrow.slice(7, 500).cast(pa.large_string()))
+    rows = tokenizer.encode_batch(sliced)
+    assert rows.type.content.content == ak.types.NumpyType("uint32")
+    assert rows.to_list() == expected[7:507]
+
+
+def _variant(edit) -> bytes:
+    document = json.loads(_train(True).to_str())
+    edit(document)
+    return json.dumps(document).encode()
+
+
+def _pattern(document):
+    document["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = bpe.TEKKEN_SPLIT.replace(
+        r"\p{N}|", r"\p{N}{1,3}|"
+    )
+
+
+def _normalizer(document):
+    document["normalizer"] = {"type": "NFC"}
+
+
+def _stripped_special(document):
+    document["added_tokens"][0]["lstrip"] = True
+
+
+def _byte_fallback(document):
+    document["model"]["byte_fallback"] = True
+
+
+def _missing_byte(document):
+    vocab = document["model"]["vocab"]
+    del vocab["Ā"]  # byte 0x00 in the byte-level alphabet
+
+
+@pytest.mark.parametrize("edit", [_pattern, _normalizer, _stripped_special, _byte_fallback, _missing_byte])
+def test_files_it_cannot_reproduce_are_refused(compiled, edit):
+    assert bpe.load_byte_level_bpe(_variant(edit)) is None
+
+
+def test_nothing_compiles_without_the_raw_text_flag(monkeypatch):
+    monkeypatch.delenv("HALO_RAW_TEXT_GIGATOKEN", raising=False)
+    assert bpe._start_build() is None
+    monkeypatch.setenv("HALO_RAW_TEXT_GIGATOKEN", "1")
+    monkeypatch.setenv("HALO_BYTE_LEVEL_BPE", "0")
+    assert bpe._start_build() is None
+
+
+@pytest.mark.skipif(unicodedata.unidata_version != "15.0.0", reason="the table holds the image's Unicode 15.0")
+def test_unicode_table_is_current(tmp_path):
+    csrc = bpe._SOURCE.parent
+    output = tmp_path / "unicode_classes.h"
+    subprocess.run([sys.executable, str(csrc / "generate_unicode_classes.py"), str(output)], check=True)
+    assert output.read_text() == (csrc / "unicode_classes.h").read_text()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
