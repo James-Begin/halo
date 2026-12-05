@@ -275,7 +275,9 @@ width of `input_ids` (`int32`).
 
 A packed Gigatoken bake of a local Parquet string column with no requested test split streams that column
 directly, writing Gigatoken's native token buffers to Arrow without Python lists. The reader decodes independent
-groups of pages, or else the file's row groups, in parallel; packing preserves source order across them. When the
+groups of pages, or else the file's row groups, in parallel, in windows of at most the column's compressed bytes over
+the decoder count (up to 16) and 32 MiB, so the first wave of decoders covers a file of up to 512 MiB; packing
+preserves source order across them. When the
 bake can use all available CPUs, Gigatoken parallelizes encoding in its native thread pool instead of using
 multiple Python workers. Plain local `tokenizer.json` assets load directly, and their IDs are checked against
 Hugging Face Tokenizers before the bake is published; tokenizer overrides or a selected Tekken backend use

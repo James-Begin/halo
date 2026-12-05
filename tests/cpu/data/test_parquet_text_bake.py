@@ -59,7 +59,7 @@ def test_streamed_rows_match_the_eager_artifact(tmp_path, monkeypatch, model_dir
     else:
         pq.write_table(table, parquet, row_group_size=117)
         with pq.ParquetFile(parquet) as reader:
-            assert 1 < len(parquet_pages.row_group_windows(reader.metadata, "body")) < reader.num_row_groups
+            assert 1 < len(parquet_pages.row_group_windows(reader.metadata, "body", workers)) < reader.num_row_groups
     results = []
     source = f"file://{parquet}"
     for name, backend in (("eager", "hf"), ("stream", "gigatoken")):
@@ -199,6 +199,18 @@ def test_decoders_read_through_their_own_parquet_file(tmp_path, monkeypatch):
     assert all(len(threads) == 1 for threads in readers.values())
 
 
+def test_a_file_below_one_window_per_worker_still_splits_across_the_workers(tmp_path):
+    path = tmp_path / "corpus.parquet"
+    texts = [f"document {index} " * 9 for index in range(4000)]
+    pq.write_table(pa.table({"text": texts}), path, row_group_size=100, use_dictionary=False, data_page_size=1024)
+    with pq.ParquetFile(path) as reader:
+        # Far below one 32 MB window, yet split about evenly: every window holds at most a worker's share of the bytes.
+        assert 6 <= len(row_group_windows(reader.metadata, "text", 6)) <= 7
+        pages = parquet_pages.read_text_page_metadata(str(path), reader, "text", 6)
+        assert pages is not None and pages.num_row_groups >= 6
+        assert 6 <= len(row_group_windows(pages, "text", 6)) <= 7
+
+
 def test_a_row_group_past_the_decode_window_streams_in_bounded_batches(tmp_path, monkeypatch):
     monkeypatch.setattr(parquet_pages, "_MAX_UNCOMPRESSED_WINDOW", 64 << 10)
     monkeypatch.setattr(parquet_text, "available_cpu_count", lambda: 4)
@@ -208,7 +220,7 @@ def test_a_row_group_past_the_decode_window_streams_in_bounded_batches(tmp_path,
     pq.write_table(pa.table({"text": texts}), path, row_group_size=20000, data_page_version="2.0")
     with pq.ParquetFile(path) as reader:
         assert parquet_pages.read_text_page_metadata(str(path), reader, "text", 4) is None
-        assert row_group_windows(reader.metadata, "text") is None
+        assert row_group_windows(reader.metadata, "text", 4) is None
     config = PreprocessingConfig(model_name_or_path="unused", mode="text", pack_sequences=True, num_proc=4)
     source = parquet_text.ParquetTextSource(str(path), ["text"])
     with parquet_text.prefetch_parquet_text(source, config) as prefetched:
