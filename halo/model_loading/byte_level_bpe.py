@@ -64,6 +64,7 @@ _SIGNATURES = {
         [_POINTER, _POINTER, ctypes.c_int, ctypes.c_int, _POINTER, _POINTER, _POINTER, ctypes.c_int],
     ),
     "bpe_stat": (ctypes.c_long, [_POINTER, ctypes.c_int]),
+    "bpe_merges_within": (ctypes.c_int64, [_POINTER, _POINTER, ctypes.c_int64, _POINTER, _POINTER]),
     "bpe_encode": (_POINTER, [_POINTER, _POINTER, _POINTER, ctypes.c_int64, ctypes.c_int]),
     "bpe_result_total": (ctypes.c_int64, [_POINTER]),
     "bpe_result_copy": (None, [_POINTER, _POINTER, _POINTER, ctypes.c_int]),
@@ -106,10 +107,11 @@ def _added_tokens(header: dict) -> list[tuple[bytes, int]] | None:
 class ByteLevelBPE:
     """A loaded tokenizer.json: ``encode``, ``encode_batch`` and ``vocab_size`` as Gigatoken's tokenizer has them."""
 
-    def __init__(self, library: ctypes.CDLL, handle: int, vocab_size: int) -> None:
+    def __init__(self, library: ctypes.CDLL, handle: int, vocab_size: int, merges_at: int) -> None:
         self._library = library
         self._handle = handle
         self.vocab_size = vocab_size
+        self._merges_at = merges_at
         self._threads = available_cpu_count()
 
     def __del__(self) -> None:
@@ -132,6 +134,19 @@ class ByteLevelBPE:
             np.asarray(layout.content.data), offsets, 1 if parallel is False else self._threads
         )
         return ak.Array(ak.contents.ListOffsetArray(ak.index.Index64(counts), ak.contents.NumpyArray(tokens)))
+
+    def reference_payload(self, payload: bytes, texts: list[str]) -> bytes:
+        """The loaded ``payload`` keeping only the merges an encode of ``texts`` can use: Hugging Face Tokenizers builds
+        it in a fraction of the time, and its IDs for ``texts``, vocabulary and added tokens stay the same."""
+        text = np.frombuffer("\n".join(texts).encode() or b"\0", dtype=np.uint8)
+        spans = np.empty((max(self._library.bpe_stat(self._handle, 1), 1), 2), dtype=np.int64)
+        close = ctypes.c_int64()
+        count = self._library.bpe_merges_within(
+            self._handle, text.ctypes.data, len(text), spans.ctypes.data, ctypes.byref(close)
+        )
+        start = self._merges_at
+        kept = b",".join(payload[start + begin : start + end] for begin, end in spans[:count].tolist())
+        return payload[: start + 1] + kept + payload[start + close.value :]
 
     def _encode(self, data: np.ndarray, offsets: np.ndarray, threads: int) -> tuple[np.ndarray, np.ndarray]:
         count = len(offsets) - 1
@@ -184,7 +199,9 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
         len(added),
     )
     vocab_entries = library.bpe_stat(handle, 0)
-    tokenizer = ByteLevelBPE(library, handle, max(vocab_entries, int(special_ids.max(initial=-1)) + 1))
+    tokenizer = ByteLevelBPE(
+        library, handle, max(vocab_entries, int(special_ids.max(initial=-1)) + 1), merges.end() - 1
+    )
     # Merges outside the vocabulary, non-byte-level entries and unmapped bytes would all need Gigatoken's rules.
     if library.bpe_stat(handle, 2) or library.bpe_stat(handle, 3) or library.bpe_stat(handle, 5):
         return None
