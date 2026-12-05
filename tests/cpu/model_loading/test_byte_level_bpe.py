@@ -81,10 +81,7 @@ def monkeypatch_module():
 @pytest.fixture(scope="module")
 def compiled(monkeypatch_module):
     monkeypatch_module.setenv("HALO_RAW_TEXT_GIGATOKEN", "1")
-    monkeypatch_module.setattr(bpe, "_build", bpe._start_build())
-    bpe._library.cache_clear()
-    yield
-    bpe._library.cache_clear()
+    monkeypatch_module.setattr(bpe, "_library", bpe._start_build())
 
 
 def _random_texts(count: int) -> list[str]:
