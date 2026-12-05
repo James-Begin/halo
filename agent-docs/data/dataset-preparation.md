@@ -285,8 +285,8 @@ A byte-level BPE file that splits on the Tekken regex (Mistral, Nemotron), the o
 Glimmer) or Qwen's after NFC, and a SentencePiece-style file (Gemma: spaces become U+2581, no split, byte fallback),
 load into Halo's own C encoder instead of Gigatoken (`halo/model_loading/byte_level_bpe.py`, `csrc/byte_level_bpe.c`).
 Its loader reads the vocabulary, then the merges in parallel chunks, in 30 to 100 ms where Gigatoken's `from_json`
-holds the GIL for 250 to 570 ms. A SentencePiece segment is one BPE word, which the encoder splits where a U+2581 run starts unless a vocabulary
-entry spans that point there. Any other file, or a host without a C compiler, keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0`
+holds the GIL for 250 to 570 ms. A SentencePiece segment is one BPE word, which the encoder splits where a U+2581 run starts or next to an ASCII
+non-letter, unless a vocabulary entry spans that point there. Any other file, or a host without a C compiler, keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0`
 turns it off. The Hugging Face check of this encoder builds the file with only the merges whose result occurs in its
 normalized probe texts (`ByteLevelBPE.reference_payload`): BPE merges only tokens that sit side by side in a piece, so
 the probes encode as with every merge, in a fraction of the time.
