@@ -1080,9 +1080,9 @@ static void encode_text(Worker* w, const uint8_t* s, size_t len) {
 // two tokens that sit side by side in a piece, so these are the only merges an encode of that text can use.
 int64_t bpe_merges_within(void* h, const uint8_t* text, int64_t len, int64_t* spans, int64_t* close) {
     Tok* t = (Tok*)h;
-    Worker* w = worker_new(t);
+    Worker w = {.t = t};  // normalize needs only the code point and output buffers, not the 6 MB word cache
     size_t m = (size_t)len;
-    const uint8_t* s = normalize(w, text, &m);
+    const uint8_t* s = normalize(&w, text, &m);
     uint8_t* seen = calloc(t->max_id + 1, 1);
     for (size_t i = 0; i < m; ++i)
         for (size_t l = 1; l <= (size_t)t->max_len && i + l <= m; ++l) {
@@ -1098,7 +1098,7 @@ int64_t bpe_merges_within(void* h, const uint8_t* text, int64_t len, int64_t* sp
             spans[2 * n] = t->merge_spans[2 * r]; spans[2 * n + 1] = t->merge_spans[2 * r + 1]; ++n;
         }
     *close = t->merges_close;
-    free(seen); worker_free(w);
+    free(seen); free(w.cps); free(w.norm.p);
     return n;
 }
 
