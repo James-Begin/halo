@@ -1,5 +1,5 @@
 """Halo's byte-level BPE encoder (``csrc/byte_level_bpe.c``) for raw-text bakes of tokenizer.json files that split on
-the Tekken regex. Under ``HALO_RAW_TEXT_GIGATOKEN`` the source compiles in the background from import
+the Tekken or the o200k regex. Under ``HALO_RAW_TEXT_GIGATOKEN`` the source compiles in the background from import
 (``LaunchLibrary``); the object it loads mirrors the Gigatoken calls ``encode_gigatoken_documents`` makes."""
 
 from __future__ import annotations
@@ -22,16 +22,28 @@ TEKKEN_SPLIT = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|"
     r"\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+O200K_SPLIT = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 _SOURCE = Path(__file__).with_name("csrc") / "byte_level_bpe.c"
 _MODEL_KEY = re.compile(rb'"model"\s*:\s*\{')
 _VOCAB_KEY = re.compile(rb'"vocab"\s*:\s*\{')
 _MERGES_KEY = re.compile(rb'"merges"\s*:\s*\[')
-_PRE_TOKENIZER = {
-    "type": "Sequence",
-    "pretokenizers": [
-        {"type": "Split", "pattern": {"Regex": TEKKEN_SPLIT}, "behavior": "Isolated", "invert": False},
-        {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
-    ],
+# The pre-tokenizer of each split the encoder implements -> whether it is o200k's.
+_PRE_TOKENIZERS = {
+    json.dumps(
+        {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": split}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+            ],
+        },
+        sort_keys=True,
+    ): o200k
+    for split, o200k in ((TEKKEN_SPLIT, False), (O200K_SPLIT, True))
 }
 _MODEL_HEAD = {
     "type": "BPE",
@@ -47,7 +59,10 @@ _ADDED_TOKEN_FLAGS = ("single_word", "lstrip", "rstrip", "normalized")
 
 _POINTER = ctypes.c_void_p
 _SIGNATURES = {
-    "bpe_load": (_POINTER, [_POINTER, _POINTER, ctypes.c_int, _POINTER, _POINTER, _POINTER, ctypes.c_int]),
+    "bpe_load": (
+        _POINTER,
+        [_POINTER, _POINTER, ctypes.c_int, ctypes.c_int, _POINTER, _POINTER, _POINTER, ctypes.c_int],
+    ),
     "bpe_stat": (ctypes.c_long, [_POINTER, ctypes.c_int]),
     "bpe_encode": (_POINTER, [_POINTER, _POINTER, _POINTER, ctypes.c_int64, ctypes.c_int]),
     "bpe_result_total": (ctypes.c_int64, [_POINTER]),
@@ -144,11 +159,12 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
     if merges is None or header is None or head is None:
         return None
     added = _added_tokens(header)
+    # The post-processor only adds special tokens, which raw-document encodes leave out.
+    o200k = _PRE_TOKENIZERS.get(json.dumps(header.get("pre_tokenizer"), sort_keys=True))
     if (
         added is None
+        or o200k is None
         or header.get("normalizer") is not None
-        or header.get("pre_tokenizer") != _PRE_TOKENIZER
-        or (header.get("post_processor") or {"type": "ByteLevel"}).get("type") != "ByteLevel"
         or {key: head.get(key) for key in _MODEL_HEAD} != _MODEL_HEAD
         or head.keys() - {*_MODEL_HEAD, "ignore_merges"}
     ):
@@ -161,6 +177,7 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
         base + vocab.end() - 1,
         base + merges.end() - 1,
         int(bool(head.get("ignore_merges"))),
+        int(o200k),
         special_data.ctypes.data,
         special_offsets.ctypes.data,
         special_ids.ctypes.data,

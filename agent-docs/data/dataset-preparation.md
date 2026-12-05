@@ -281,11 +281,12 @@ multiple Python workers. Plain local `tokenizer.json` assets load directly, and 
 Hugging Face Tokenizers before the bake is published; tokenizer overrides or a selected Tekken backend use
 Transformers.
 
-A byte-level BPE file that splits on the Tekken regex with no normalizer (Mistral, Nemotron) loads into Halo's own C
-encoder instead of Gigatoken (`halo/model_loading/byte_level_bpe.py`, `csrc/byte_level_bpe.c`). Its loader reads the
-vocabulary and merges in about 75 ms where Gigatoken's `from_json` holds the GIL for 250 ms or more. Any other file, or a
-host without a C compiler, keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0` turns it off. `unicode_classes.h` holds the image's
-Unicode 15.0 classes; `csrc/generate_unicode_classes.py` rewrites it.
+A byte-level BPE file that splits on the Tekken regex (Mistral, Nemotron) or the o200k one (gpt-oss, Inkling 2, Muse
+Glimmer) with no normalizer loads into Halo's own C encoder instead of Gigatoken
+(`halo/model_loading/byte_level_bpe.py`, `csrc/byte_level_bpe.c`). Its loader reads the vocabulary and merges in 75 to
+90 ms where Gigatoken's `from_json` holds the GIL for 250 to 570 ms. Any other file, or a host without a C compiler,
+keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0` turns it off. `unicode_classes.h` holds the image's Unicode 15.0 classes;
+`csrc/generate_unicode_classes.py` rewrites it.
 
 Under `HALO_RAW_TEXT_GIGATOKEN` the best-fit decreasing packer (`halo/data/pipeline/document_packing.py`) runs its layout and EOS
 gather in `csrc/document_packing.c` instead of 1.4 ms of Python per 1,000 documents, and keeps the Python path where no
