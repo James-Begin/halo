@@ -85,16 +85,19 @@ class UnsupportedFileDocumentTokenizer(ValueError):
 def _load_document_encoders(
     payload: bytes, eos: str | None, specials: list[str], probes: list[str]
 ) -> Iterator[tuple[Any, Callable[[], dict | None]]]:
-    """Build both parsers concurrently from identical bytes; their constructors hold the GIL."""
+    """Build the native encoder and, in a child process, the Hugging Face reference that checks it. Gigatoken's
+    constructor holds the GIL, so the child starts first; Halo's encoder loads first and hands the child the file
+    trimmed to the merges the probes can use."""
     script = Path(__file__).with_name("tokenizer_file_reference.py")
+    native = load_byte_level_bpe(payload)
     # A seekable input lets the child read the whole snapshot while the native call holds the GIL.
     with tempfile.TemporaryFile() as snapshot, tempfile.TemporaryFile() as output:
         snapshot.write(json.dumps((eos, specials, probes)).encode() + b"\n")
-        snapshot.write(payload)
+        snapshot.write(native.reference_payload(payload, [*probes, eos or ""]) if native is not None else payload)
         snapshot.seek(0)
         command = [sys.executable, str(script)]
         with subprocess.Popen(command, stdin=snapshot, stdout=output) as reference:
-            native = load_byte_level_bpe(payload) or gigatoken.Tokenizer.from_json(payload)
+            native = native or gigatoken.Tokenizer.from_json(payload)
 
             def reference_result() -> dict | None:
                 status = reference.wait()

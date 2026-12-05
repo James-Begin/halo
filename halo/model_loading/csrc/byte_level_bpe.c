@@ -145,6 +145,10 @@ typedef struct {
     size_t sp_min, sp_max;
     int sp_distinct; uint8_t sp_byte[2];
     long n_vocab, n_merges, n_unresolved, n_outside_alphabet, n_special;
+    uint32_t max_id, max_len;   // the largest vocab id and entry length
+    int64_t* merge_spans;       // per rank: start, end of its JSON entry from the merges array's '['
+    int32_t* merge_result;      // per rank: the merged id, -1 when unresolved
+    int64_t merges_close;       // offset of the merges array's ']'
     void* workers[256];  // per-thread caches, kept across calls
     pthread_mutex_t lock;
 } Tok;
@@ -260,11 +264,13 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int o20
         if (count == cap) { cap *= 2; offs = realloc(offs, cap * 4); lens = realloc(lens, cap * 4); ids = realloc(ids, cap * 4); }
         offs[count] = (uint32_t)t->vocab.arena.n; lens[count] = (uint32_t)raw.n; ids[count] = (uint32_t)id; ++count;
         if ((uint32_t)id > max_id) max_id = (uint32_t)id;
+        if (raw.n > t->max_len) t->max_len = (uint32_t)raw.n;
         bput(&t->vocab.arena, raw.p, raw.n);
         skip_space(&p); if (*p == ',') { ++p; skip_space(&p); }
     }
     table_build(&t->vocab, max_id, ids, count, offs, lens);
     t->n_vocab = (long)count;
+    t->max_id = max_id;
     size_t short_cap = 16; while (short_cap < count * 2) short_cap <<= 1;
     t->short_slots = (ShortSlot*)calloc(short_cap, sizeof(ShortSlot)); t->short_mask = short_cap - 1;
     for (size_t i = 0; i < count; ++i) {
@@ -283,21 +289,34 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int o20
     t->merges = calloc(merge_cap, sizeof(MergeSlot)); t->merge_mask = merge_cap - 1;
     Buf a = {0}, b = {0}, ra = {0}, rb = {0}, ab = {0};
     uint32_t rank = 0;
+    size_t span_cap = 0;
     while (*p == '[' || *p == '"') {
+        if (rank == span_cap) {
+            span_cap = span_cap * 2 + 4096;
+            t->merge_spans = realloc(t->merge_spans, span_cap * 16); t->merge_result = realloc(t->merge_result, span_cap * 4);
+        }
+        t->merge_spans[2 * rank] = p - merges;
+        t->merge_result[rank] = -1;
         if (*p == '[') {
             ++p; skip_space(&p); parse_string(&p, &a); skip_space(&p); ++p; skip_space(&p); parse_string(&p, &b); skip_space(&p); ++p;
         } else {
             parse_string(&p, &ab);
             uint8_t* sp = memchr(ab.p, ' ', ab.n);
-            if (!sp) { ++t->n_unresolved; ++rank; skip_space(&p); if (*p == ',') { ++p; skip_space(&p); } continue; }
+            if (!sp) {
+                ++t->n_unresolved; t->merge_spans[2 * rank + 1] = p - merges; ++rank;
+                skip_space(&p); if (*p == ',') { ++p; skip_space(&p); }
+                continue;
+            }
             a.n = 0; bput(&a, ab.p, sp - ab.p); b.n = 0; bput(&b, sp + 1, ab.n - (sp - ab.p) - 1);
         }
+        t->merge_spans[2 * rank + 1] = p - merges;
         int ok = to_raw(&a, &ra) && to_raw(&b, &rb);
         int32_t ia = ok ? table_find(&t->vocab, ra.p, ra.n) : -1, ib = ok ? table_find(&t->vocab, rb.p, rb.n) : -1;
         ab.n = 0; bput(&ab, ra.p, ra.n); bput(&ab, rb.p, rb.n);
         int32_t im = ok ? table_find(&t->vocab, ab.p, ab.n) : -1;
         if (ia < 0 || ib < 0 || im < 0) ++t->n_unresolved;
         else {
+            t->merge_result[rank] = im;
             uint64_t k = ((uint64_t)(ia + 1) << 32) | (uint32_t)(ib + 1);
             for (size_t i = mix(k) & t->merge_mask;; i = (i + 1) & t->merge_mask) {
                 if (!t->merges[i].key) { t->merges[i].key = k; t->merges[i].val = ((uint64_t)rank << 32) | (uint32_t)im; break; }
@@ -308,6 +327,7 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int o20
         skip_space(&p); if (*p == ',') { ++p; skip_space(&p); }
     }
     t->n_merges = rank;
+    t->merges_close = p - merges;
     free(a.p); free(b.p); free(ra.p); free(rb.p); free(ab.p); free(key.p); free(raw.p);
     return t;
 }
@@ -321,6 +341,27 @@ long bpe_stat(void* h, int which) {
         case 3: return t->n_outside_alphabet; case 4: return t->n_special;
         default: { long m = 0; for (int b = 0; b < 256; ++b) m += t->byte_id[b] < 0; return m; }
     }
+}
+
+// The JSON spans (start, end from the merges array's '[') of the merges whose result occurs in text[0, len), in rank
+// order, and the offset of the array's ']' after them; returns their count. BPE only tries to merge two tokens that sit
+// side by side in a piece, so these are the only merges an encode of that text can use.
+int64_t bpe_merges_within(void* h, const uint8_t* text, int64_t len, int64_t* spans, int64_t* close) {
+    Tok* t = (Tok*)h;
+    uint8_t* seen = calloc(t->max_id + 1, 1);
+    for (int64_t i = 0; i < len; ++i)
+        for (int64_t l = 1; l <= t->max_len && i + l <= len; ++l) {
+            int32_t id = table_find(&t->vocab, text + i, (size_t)l);
+            if (id >= 0) seen[id] = 1;
+        }
+    int64_t n = 0;
+    for (long r = 0; r < t->n_merges; ++r)
+        if (t->merge_result[r] >= 0 && seen[t->merge_result[r]]) {
+            spans[2 * n] = t->merge_spans[2 * r]; spans[2 * n + 1] = t->merge_spans[2 * r + 1]; ++n;
+        }
+    *close = t->merges_close;
+    free(seen);
+    return n;
 }
 
 // ---------------------------------------------------------------- per-thread worker
@@ -803,7 +844,7 @@ void bpe_free(void* h) {
     for (int i = 0; i < 256; ++i) if (t->workers[i]) worker_free((Worker*)t->workers[i]);
     Table* tables[2] = {&t->vocab, &t->special};
     for (int i = 0; i < 2; ++i) { free(tables[i]->arena.p); free(tables[i]->off); free(tables[i]->len); free(tables[i]->slots); }
-    free(t->short_slots); free(t->merges);
+    free(t->short_slots); free(t->merges); free(t->merge_spans); free(t->merge_result);
     pthread_mutex_destroy(&t->lock);
     free(t);
 }
