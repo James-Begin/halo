@@ -205,6 +205,18 @@ def test_merges_whose_strings_look_like_entry_boundaries_load_alike(compiled):
         assert tokenizer.encode_batch(texts).to_list() == expected
 
 
+def test_guessed_chunk_starts_past_the_merges_array_are_no_merges(compiled):
+    """Chunk starts are guessed over the rest of the file too; the chunk that reaches the array's ']' ends the merges."""
+    document = json.loads(_train(False).to_str())
+    payload = json.dumps(document).encode()
+    reference = Tokenizer.from_buffer(payload)
+    expected = [encoding.ids for encoding in reference.encode_batch(PROBES, add_special_tokens=False)]
+    document["trailing"] = [pair[::-1] for pair in document["model"]["merges"]] * 4  # most guesses land in here
+    tokenizer = bpe.load_byte_level_bpe(json.dumps(document).encode())
+    assert tokenizer is not None
+    assert tokenizer.encode_batch(PROBES).to_list() == expected
+
+
 def test_a_merge_of_a_byte_fallback_token_keeps_sentencepiece_words_whole_at_text_boundaries(compiled):
     """A merge that joins a byte fallback token to text builds a name, such as '<0x9C>,', that no text shows."""
     document = json.loads(_train_sentencepiece(False).to_str())
@@ -258,6 +270,11 @@ def _fallback_across_a_space(document):  # a merge of fallback tokens no text sh
     document["model"]["vocab"]["<0x41>\u2581"] = len(document["model"]["vocab"])
 
 
+def _non_merge_element(document):  # the parse would stop here and drop the merges after it
+    merges = document["model"]["merges"]
+    merges.insert(len(merges) // 2, 1)
+
+
 def _no_normalizer(document):
     document["normalizer"] = None
 
@@ -266,7 +283,9 @@ def _unknown_only(document):
     document["model"]["byte_fallback"] = False
 
 
-@pytest.mark.parametrize("edit", [_pattern, _normalizer, _stripped_special, _byte_fallback, _missing_byte])
+@pytest.mark.parametrize(
+    "edit", [_pattern, _normalizer, _stripped_special, _byte_fallback, _missing_byte, _non_merge_element]
+)
 def test_files_it_cannot_reproduce_are_refused(compiled, edit):
     assert bpe.load_byte_level_bpe(_variant(edit)) is None
 
