@@ -32,6 +32,7 @@ QWEN_SPLIT = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 _SOURCE = Path(__file__).with_name("csrc") / "byte_level_bpe.c"
+_UNICODE_GENERATOR = Path(__file__).with_name("csrc") / "generate_unicode_classes.py"
 _MODEL_KEY = re.compile(rb'"model"\s*:\s*\{')
 _VOCAB_KEY = re.compile(rb'"vocab"\s*:\s*\{')
 _MERGES_KEY = re.compile(rb'"merges"\s*:\s*\[')
@@ -86,7 +87,7 @@ _SIGNATURES = {
 def _start_build() -> LaunchLibrary | None:
     if not env_flag("HALO_RAW_TEXT_GIGATOKEN") or not env_flag("HALO_BYTE_LEVEL_BPE", default=True):
         return None
-    return LaunchLibrary(_SOURCE, _SIGNATURES)
+    return LaunchLibrary(_SOURCE, _SIGNATURES, header=("unicode_classes.h", _UNICODE_GENERATOR))
 
 
 # The compile runs while the rest of the bake imports.
@@ -138,17 +139,26 @@ class ByteLevelBPE:
         tokens, _ = self._encode(data, np.array([0, len(data)], dtype=np.int64), 1)
         return tokens
 
-    def encode_batch(self, texts: ak.Array | list[str], parallel: bool | None = None) -> ak.Array:
-        """Token ids per document as an awkward ``var * uint32`` array; ``parallel=False`` runs on one thread."""
+    def encode_batch(self, texts: ak.Array | list[str], parallel: bool | int | None = None) -> ak.Array:
+        """Token ids per document as an awkward ``var * uint32`` array; ``parallel=False`` runs on one thread and a
+        positive integer caps the thread count."""
         if isinstance(texts, list):
             texts = ak.from_arrow(pa.array(texts, type=pa.large_string()))
         layout = ak.to_layout(texts)
+        if isinstance(layout, (ak.contents.BitMaskedArray, ak.contents.ByteMaskedArray)):
+            if ak.any(ak.is_none(texts)):
+                raise TypeError(f"ByteLevelBPE.encode_batch takes non-null strings, not {texts.type}.")
+            layout = layout.content[: len(layout)]
         if not isinstance(layout, ak.contents.ListOffsetArray) or layout.parameter("__array__") != "string":
             raise TypeError(f"ByteLevelBPE.encode_batch takes non-null strings, not {texts.type}.")
         offsets = np.asarray(layout.offsets.data, dtype=np.int64)
-        tokens, counts = self._encode(
-            np.asarray(layout.content.data), offsets, 1 if parallel is False else self._threads
-        )
+        if parallel is False:
+            threads = 1
+        elif isinstance(parallel, int) and not isinstance(parallel, bool):
+            threads = max(1, min(parallel, self._threads))
+        else:
+            threads = self._threads
+        tokens, counts = self._encode(np.asarray(layout.content.data), offsets, threads)
         return ak.Array(ak.contents.ListOffsetArray(ak.index.Index64(counts), ak.contents.NumpyArray(tokens)))
 
     def reference_payload(self, payload: bytes, texts: list[str]) -> bytes:

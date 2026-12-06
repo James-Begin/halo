@@ -8,14 +8,16 @@ import threading
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from datasets import load_from_disk
+from datasets import Dataset, load_from_disk
 
 from halo.data.preprocessed import parquet_text, prepare_dataset_tool
 from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
 from halo.data.preprocessed.parquet_text import find_parquet_text_source
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
+from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import parquet_pages
 from halo.data.sources.parquet_pages import row_group_windows
+from halo.model_loading import byte_level_bpe as bpe
 from halo.model_loading.tokenizer_file import GigatokenDocumentTokenizer
 from tests.common.models import MISTRAL3_119B_MOE, PINNED_REVISIONS, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_config, load_cached_tokenizer
@@ -64,6 +66,8 @@ def test_streamed_rows_match_the_eager_artifact(tmp_path, monkeypatch, model_dir
     source = f"file://{parquet}"
     for name, backend in (("eager", "hf"), ("stream", "gigatoken")):
         monkeypatch.setenv("HALO_RAW_TEXT_GIGATOKEN", "1" if name == "stream" else "0")
+        if name == "stream":
+            monkeypatch.setattr(bpe, "_library", bpe._start_build())
         config = PreprocessingConfig(
             model_name_or_path=model_dir,
             mode="text",
@@ -199,6 +203,24 @@ def test_decoders_read_through_their_own_parquet_file(tmp_path, monkeypatch):
     assert all(len(threads) == 1 for threads in readers.values())
 
 
+def test_decoded_windows_come_from_arrow_jemalloc_pool_until_the_prefetch_ends(tmp_path):
+    if "jemalloc" not in pa.supported_memory_backends():
+        pytest.skip("this Arrow build has no jemalloc pool")
+    path = tmp_path / "corpus.parquet"
+    texts = [f"document {index} " * 9 for index in range(4000)]
+    pq.write_table(pa.table({"text": texts}), path, row_group_size=300, use_dictionary=False, data_page_size=1024)
+    config = PreprocessingConfig(model_name_or_path="unused", mode="text", pack_sequences=True, num_proc=4)
+    default = pa.default_memory_pool()
+    jemalloc = pa.jemalloc_memory_pool()
+    held = jemalloc.bytes_allocated()
+    with parquet_text.prefetch_parquet_text(parquet_text.ParquetTextSource(str(path), ["text"]), config) as prefetched:
+        assert pa.default_memory_pool().backend_name == "jemalloc"
+        batches = list(prefetched.batches)
+        assert jemalloc.bytes_allocated() - held >= sum(batch.nbytes for batch in batches) // 2
+    assert pa.default_memory_pool().backend_name == default.backend_name
+    assert [text for batch in batches for text in batch.column(0).to_pylist()] == texts
+
+
 def test_a_file_below_one_window_per_worker_still_splits_across_the_workers(tmp_path):
     path = tmp_path / "corpus.parquet"
     texts = [f"document {index} " * 9 for index in range(4000)]
@@ -248,6 +270,50 @@ def test_encoding_uses_rayon_for_the_bake_budget(tmp_path, monkeypatch, availabl
     )
     parquet_text.pack_parquet_text(parquet_text.ParquetTextSource(str(path), ["text"]), tokenizer, config, "train")
     assert calls == [parallel]
+
+
+@pytest.mark.parametrize(("pack_sequences", "append_eos"), [(True, True), (False, True), (False, False)])
+def test_raw_text_tokenize_dataset_matches_hf(tmp_path, monkeypatch, model_dir, pack_sequences, append_eos):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HALO_RAW_TEXT_GIGATOKEN", "1")
+    monkeypatch.setattr(bpe, "_library", bpe._start_build())
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    texts = [None, "", "Hello world! 🚀", "e\u0301 \u0eb8\u0eba", "x " * 40, "", "last doc"]
+    dataset = Dataset.from_dict({"text": texts, "id": list(range(len(texts)))})
+    for sample in (dataset, dataset.select([6, 2, 0, 3, 4])):
+        results = {}
+        for backend in ("hf", "gigatoken"):
+            monkeypatch.setenv("HALO_RAW_TEXT_GIGATOKEN", "1" if backend == "gigatoken" else "0")
+            cfg = PreprocessingConfig(
+                model_name_or_path=model_dir,
+                mode="text",
+                pack_sequences=pack_sequences,
+                append_eos=append_eos,
+                max_length=7,
+                tokenizer_backend=backend,
+                num_proc=4,
+            )
+            results[backend] = tokenize_dataset(sample, tokenizer, cfg, "train")[:]
+        assert results["gigatoken"] == results["hf"]
+
+
+def test_find_local_parquet_dataset_matches_datasets_loader(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(parquet_pages, "_DECODE_WINDOW_BYTES", 4 << 10)
+    monkeypatch.setattr(parquet_text, "available_cpu_count", lambda: 4)
+    path = tmp_path / "corpus.parquet"
+    texts = [f"document {index} " * 9 for index in range(4000)]
+    pq.write_table(
+        pa.table({"id": [str(i) for i in range(len(texts))], "text": texts}),
+        path,
+        use_dictionary=False,
+        data_page_size=1024,
+    )
+    loaded = parquet_text.find_local_parquet_dataset(str(path))
+    assert loaded is not None
+    assert loaded["train"].column_names == ["id", "text"]
+    assert loaded["train"]["text"] == texts
+    assert loaded["train"]["id"] == [str(i) for i in range(len(texts))]
 
 
 if __name__ == "__main__":
