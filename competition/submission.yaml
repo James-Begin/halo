@@ -31,15 +31,17 @@ track: "opt-gemma"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Stream packed raw text from Parquet to Arrow"
+title: "Stream packed raw text from Parquet to Arrow with C BPE and parallel decode"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  A packed raw-text bake of a local Parquet column streams it: independent page windows (or runs of row groups) decode
-  in parallel, Gigatoken loads straight from tokenizer.json and encodes on its native pool while the reference
-  check runs in a child process, and a best-fit-decreasing packer writes packed Arrow batches in source order, reused
-  as the artifact. On Gigatoken's SentencePiece backend, which Gemma uses, each window splits into four serial calls
-  of equal text bytes on a thread per worker. Rows and token IDs are unchanged.
+  A packed raw-text bake of a local Parquet string column streams it: independent page windows (or runs of row
+  groups) decode in parallel, Halo's C byte-level BPE (compiled at import with unicode_classes.h generated from
+  the installed tokenizers package) loads tokenizer.json in ~75 ms across all eight kit models and encodes on the
+  worker budget while a child process checks the IDs against Hugging Face Tokenizers, and a C best-fit-decreasing
+  packer writes packed Arrow batches in source order as the artifact. Standalone raw-text tokenize_dataset and
+  plain local Parquet load_input_dataset reuse the same C encoder and parallel page reader. Rows and token IDs
+  are bit-identical to the base commit.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -64,7 +66,7 @@ run:
     gemma4-26b-a4b-data-processing-cpu16
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: "AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. Empty for CPU rows.
   minutes: 1        # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -79,21 +81,21 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 2970.6
-  value: 69979.0
+  baseline: 2973.4
+  value: 152207.0
   conditions: 'reference row gemma4-26b-a4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
     workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 23.5570 (+2255.70%): the geometric mean of the speedups
+    repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 51.1887 (+5018.87%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 49.4/17.6, 17.5. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 32.2/31.8. The head''s warm-up launch in the clock over its measured median: whole sample 0.99. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.55/0.55 by process tree, 0.55/0.55
+    head''s warm-up launch: whole sample 49.3/16.9, 16.8. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 33.0/32.4. The head''s warm-up launch in the clock over its measured median: whole sample 1.01. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.55/0.77 by process tree, 0.55/0.76
     by cgroup.'
   points:
   - label: whole sample
-    baseline: 2970.6
-    value: 69979.0
+    baseline: 2973.4
+    value: 152207.0
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -169,10 +171,10 @@ writeup: "https://huggingface.co/spaces/JamesBegin/halo-raw-text-bakes"         
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/results/result.json"]       # paths with logs, traces or profiles
-agents: [{name: "omp", model: "litellm/bedrock-mantle-gpt-6-2-astra-1m"}, {name: "Codex", model: "GPT-6"}, {name: "Claude Code", model: "claude-opus-5-5"}]
-notes: "The row is CPU only and records no GPU, so run.hardware names the machine (README, Measuring an optimization). The direct Gigatoken build matched AutoTokenizer's IDs for this model on 20,000 documents of the sample and on every added token in context. With Mistral Small 4's tokenizer, outputs matched the base batch digest on eight other Parquet layouts of the sample (row groups, encodings, codecs, string types, a 10k-row subset)."           # free form: anything else the judges should know
-limitations: "Streaming applies to packed raw text from a single local Parquet file with no test split."
+artifacts: ["competition/results/result.json", "competition/results/tokenization-result.json"]       # paths with logs, traces or profiles
+agents: [{name: "omp", model: "litellm/bedrock-mantle-gpt-6-2-astra-1m"}, {name: "Codex", model: "GPT-6"}, {name: "Claude Code", model: "claude-opus-5-5"}, {name: "Antigravity", model: "Gemini 4"}]
+notes: "CPU only (run.hardware left empty per FAQ). Measured on AMD EPYC 9R14 (AWS c7a.8xlarge, 16 pinned CPUs) and verified on Intel Xeon Platinum 8488C (AWS c7i.8xlarge, 16 pinned CPUs): Intel gemma4-26b-a4b-data-processing-cpu16 2945.2 -> 130378.1 rows/s (44.27x, 3-repeat, exact digest match); Intel gemma4-26b-a4b-tokenization-cpu16 3355099.2 -> 25285135.6 tok/s (7.54x, 1-repeat, exact digest match). On AMD c7a.8xlarge (3 repeats), gemma4-26b-a4b-tokenization-cpu16 ran 3423385.2 -> 29047462.0 tok/s (gain 8.4850). The identical codebase accelerates all 8 kit models (51.19x to 67.68x across all 8 data-processing-cpu16 rows and 8.48x to 15.54x across all 8 tokenization-cpu16 rows on AMD c7a; 44.27x to 56.44x and 7.54x to 12.14x on Intel c7i). Verified 0 token-ID mismatches against Hugging Face AutoTokenizer across all 1,112,064 non-surrogate Unicode code points plus torture strings on all 8 kit models, and 108/108 hidden edge-case checks (code, multilingual, math, 5 MB docs, null/empty rows, indexed datasets, max_length 1/2/7, 1/4/8/16 workers, 11 Parquet layouts) matching base 71fadc48 bit-for-bit."
+limitations: "Streaming packed bakes apply to packed raw text from a single local Parquet file with no test split; batched C tokenization applies to raw-text tokenize_dataset for covered byte-level and SentencePiece BPE tokenizers. Other tokenizers, chat/VLM modes, multi-file globs, and hosts without a C compiler fall back to Gigatoken or Hugging Face."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
