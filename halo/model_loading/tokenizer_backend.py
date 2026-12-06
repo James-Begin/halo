@@ -40,11 +40,19 @@ def encode_gigatoken_documents(
     texts: list[str] | pa.Array,
     cap: int | None,
     eos_id: int | None,
-    parallel: bool | None,
+    parallel: bool | int | None,
     keep_empty: bool,
 ) -> pa.ListArray:
+    if not len(texts):
+        return pa.array([], type=pa.list_(pa.int32()))
     if isinstance(texts, pa.Array):
-        texts = ak.from_arrow(texts.cast(pa.large_string()))
+        casted = texts.cast(pa.large_string())
+        if casted.null_count == 0 and casted.buffers()[0] is not None:
+            # Drop a retained all-valid bitmap (e.g. after pc.filter) so awkward yields a non-optional string layout.
+            casted = pa.Array.from_buffers(
+                pa.large_string(), len(casted), [None, *casted.buffers()[1:]], offset=casted.offset
+            )
+        texts = ak.from_arrow(casted)
     rows = native.encode_batch(texts, parallel=parallel)
     if eos_id is not None and cap is not None:
         rows = rows[:, :cap]

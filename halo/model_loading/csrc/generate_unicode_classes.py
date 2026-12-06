@@ -1,11 +1,16 @@
 """Writes unicode_classes.h: the Unicode classes byte_level_bpe.c's split regexes read, as sorted ranges of equal bits,
 and the tables of its NFC normalizer: combining classes, quick-check ranges, canonical decompositions and compositions.
 
-Run as `python generate_unicode_classes.py <out.h>` under the image's Python, whose `unicodedata` sets the version.
+When ``tokenizers`` is installed, classes and NFC tables match its Rust regex and normalizer across every code point.
 """
 
 import sys
 import unicodedata
+
+try:
+    from tokenizers import Regex, normalizers, pre_tokenizers
+except ImportError:
+    Regex = normalizers = pre_tokenizers = None
 
 LU, LL, LT, LM, LO, M, N, WS = (1 << i for i in range(8))
 CATEGORY_BITS = {
@@ -22,43 +27,86 @@ CATEGORY_BITS = {
     "No": N,
 }
 CONTROL_SPACES = frozenset({0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x85})
+WS_CATEGORIES = frozenset({"Zs", "Zl", "Zp"})
+REGEX_CLASSES = (
+    (LU, r"\p{Lu}+"),
+    (LL, r"\p{Ll}+"),
+    (LT, r"\p{Lt}+"),
+    (LM, r"\p{Lm}+"),
+    (LO, r"\p{Lo}+"),
+    (M, r"\p{M}+"),
+    (N, r"\p{N}+"),
+    (WS, r"\s+"),
+)
 
 
-def _bits(cp: int) -> int:
-    category = unicodedata.category(chr(cp))
-    space = cp in CONTROL_SPACES or category in ("Zs", "Zl", "Zp")
-    return CATEGORY_BITS.get(category, 0) | (WS if space else 0)
+def _unicode_tables() -> tuple[list, list, list, list, list, list]:
+    """Class ranges and NFC tables, synced to ``tokenizers`` when present (its regex uses a newer Unicode than Python
+    3.12 while its NFC normalizer uses an older one)."""
+    cat_fn = unicodedata.category
+    comb_fn = unicodedata.combining
+    decomp_fn = unicodedata.decomposition
+    nfc_str = normalizers.NFC().normalize_str if normalizers is not None else lambda s: unicodedata.normalize("NFC", s)
+    nfd_str = normalizers.NFD().normalize_str if normalizers is not None else lambda s: unicodedata.normalize("NFD", s)
+    check_ccc = normalizers is not None
 
-
-HANGUL = range(0xAC00, 0xD7A4)
-
-
-def _nfc_tables() -> tuple[list, list, list, list, list]:
-    """Combining classes, ranges that fail NFC's quick check, full canonical decompositions (Hangul is algorithmic),
-    their code point pool and primary compositions."""
-    ccc = [(cp, unicodedata.combining(chr(cp))) for cp in range(0x110000) if unicodedata.combining(chr(cp))]
-    decompositions, pool, compositions, second = [], [], [], set()
+    bits = bytearray(0x110000)
+    unassigned: list[str] = []
+    ccc, decompositions, pool, compositions, second, unsafe_cps = [], [], [], [], set(), []
     for cp in range(0x110000):
-        mapping = unicodedata.decomposition(chr(cp))
-        if cp in HANGUL or not mapping or mapping.startswith("<"):
+        if 0xD800 <= cp <= 0xDFFF:
             continue
-        full = [ord(c) for c in unicodedata.normalize("NFD", chr(cp))]
-        decompositions.append((cp, len(pool), len(full)))
-        pool += full
-        parts = [int(part, 16) for part in mapping.split()]
-        if len(parts) == 2 and unicodedata.normalize("NFC", chr(parts[0]) + chr(parts[1])) == chr(cp):
-            compositions.append((parts[0], parts[1], cp))
-            second.add(parts[1])
+        ch = chr(cp)
+        cat = cat_fn(ch)
+        if cat == "Cn":
+            unassigned.append(ch)
+            continue
+        bits[cp] = CATEGORY_BITS.get(cat, 0) | (WS if (cp in CONTROL_SPACES or cat in WS_CATEGORIES) else 0)
+        c = comb_fn(ch)
+        if c and (not check_ccc or nfc_str("\u0345" + ch) != "\u0345" + ch or nfc_str(ch + "\u0334") != ch + "\u0334"):
+            ccc.append((cp, c))
+        mapping = decomp_fn(ch)
+        if mapping and not (0xAC00 <= cp < 0xD7A4) and not mapping.startswith("<"):
+            full = [ord(x) for x in nfd_str(ch)]
+            if full != [cp]:
+                decompositions.append((cp, len(pool), len(full)))
+                pool += full
+            parts = [int(part, 16) for part in mapping.split()]
+            if len(parts) == 2 and nfc_str(chr(parts[0]) + chr(parts[1])) == ch:
+                compositions.append((parts[0], parts[1], cp))
+                second.add(parts[1])
+            elif nfc_str(ch) != ch:
+                unsafe_cps.append(cp)
+
+    if pre_tokenizers is not None and Regex is not None:
+        # Rust's regex crate can cover a newer Unicode version than Python's unicodedata: scan Python's Cn code points.
+        scan = pre_tokenizers.Split(Regex(r"[\p{L}\p{M}\p{N}\s]+"), behavior="removed", invert=True)
+        added = "".join(piece for piece, _ in scan.pre_tokenize_str("".join(unassigned)))
+        if added:
+            for bit, pattern in REGEX_CLASSES:
+                matcher = pre_tokenizers.Split(Regex(pattern), behavior="removed", invert=True)
+                for piece, _ in matcher.pre_tokenize_str(added):
+                    for ch in piece:
+                        bits[ord(ch)] |= bit
+
+    ranges: list[list[int]] = []
+    cur, start = bits[0], 0
+    for cp in range(1, 0x110000):
+        b = bits[cp]
+        if b != cur:
+            ranges.append([start, cp - 1, cur])
+            start, cur = cp, b
+    ranges.append([start, 0x10FFFF, cur])
+
     second.update(range(0x1161, 0x1176), range(0x11A8, 0x11C3))  # Hangul vowels and trailing consonants
     unsafe: list[list[int]] = []
-    for cp in range(0x110000):
-        if cp in second or unicodedata.normalize("NFC", chr(cp)) != chr(cp):
-            if unsafe and unsafe[-1][1] == cp - 1:
-                unsafe[-1][1] = cp
-            else:
-                unsafe.append([cp, cp])
+    for cp in sorted(second.union(unsafe_cps)):
+        if unsafe and unsafe[-1][1] == cp - 1:
+            unsafe[-1][1] = cp
+        else:
+            unsafe.append([cp, cp])
     compositions.sort()
-    return ccc, unsafe, decompositions, pool, compositions
+    return ranges, ccc, unsafe, decompositions, pool, compositions
 
 
 def _table(f, name: str, rows: list, width: int) -> None:
@@ -71,13 +119,7 @@ def _table(f, name: str, rows: list, width: int) -> None:
 
 
 def main(path: str) -> None:
-    ranges: list[list[int]] = []
-    for cp in range(0x110000):
-        bits = _bits(cp)
-        if ranges and ranges[-1][2] == bits:
-            ranges[-1][1] = cp
-        else:
-            ranges.append([cp, cp, bits])
+    ranges, ccc, unsafe, decompositions, pool, compositions = _unicode_tables()
     with open(path, "w") as f:
         f.write(
             f"// Generated by generate_unicode_classes.py from Unicode {unicodedata.unidata_version}: first, last, bits.\n"
@@ -87,7 +129,6 @@ def main(path: str) -> None:
         cells = [f"{{{a},{b},{c}}}" for a, b, c in ranges]
         f.write(",\n".join(",".join(cells[i : i + 8]) for i in range(0, len(cells), 8)))
         f.write("};\n")
-        ccc, unsafe, decompositions, pool, compositions = _nfc_tables()
         f.write(
             "// NFC: (code point, combining class), quick-check No or Maybe ranges, (code point, pool offset, length)\n"
         )
