@@ -146,6 +146,10 @@ class ModeSetupMixin:
                     excluded_params=self._fsdp_excluded_params(),
                     dp_replicate_size=config.dp_replicate_size,
                 )
+                if self._bf16_optimizer:
+                    self._install_deferred_clip()
+        elif self._bf16_optimizer and not has_packed_quantized_params(self.model):
+            self._install_deferred_clip()
         if mode and is_global_main_process():
             logger.info(f"✓ {mode} mode configured")
 

@@ -13,6 +13,14 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.fused_inkling2 import (
+    fused_attention_residual,
+    fused_dual_rms_norm_cat,
+    fused_dynamic_short_conv,
+    fused_gated_sigmoid_mul,
+    fused_short_conv,
+    fused_tanh_mix,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -33,6 +41,27 @@ _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
 
 
+def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Native fused Gemma-mode RMSNorm (fp32 variance and weight multiply internally)."""
+    shape = (hidden_states.shape[-1],)
+    if self.weight.dtype != hidden_states.dtype:
+        return F.rms_norm(hidden_states.float(), shape, self.weight.float(), self.variance_epsilon).type_as(
+            hidden_states
+        )
+    return F.rms_norm(hidden_states, shape, self.weight, self.variance_epsilon)
+
+
+def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Native fused weightless RMSNorm (fp32 variance accumulation internally)."""
+    return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
+
+
+def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Fused sigmoid-gated attention output projection without fp32 intermediates."""
+    gate = self.gate_proj(hidden_states)
+    return self.linear(fused_gated_sigmoid_mul(attn_output, gate))
+
+
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
     that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
@@ -46,10 +75,13 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    """Each position's queries attend over its block states: fused Triton kernel on CUDA without ``cat`` or fp32
+    ``bmm``, else two matmuls and a softmax over the blocks."""
+    if partial_block_states.is_cuda:
+        queries = self.query.view(-1, partial_block_states.shape[-1])
+        fused = fused_attention_residual(block_states, partial_block_states, queries, self.norm.eps)
+        if fused is not None:
+            return fused.unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -69,6 +101,12 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
+    if hidden_states.is_cuda and hidden_states.shape[-1] <= 8192:
+        gate_hidden = fused_dual_rms_norm_cat(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
+        gate_hidden = self.down_proj(gate_hidden)
+        fg_in = gate_hidden.to(self.forget_gate_proj.weight.dtype)
+        mg_in = gate_hidden.to(self.message_gate_proj.weight.dtype)
+        return fused_tanh_mix(self.forget_gate_proj(fg_in), self.message_gate_proj(mg_in), hidden_states, message)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -81,6 +119,10 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    if partial_block_states.is_cuda:
+        fused = fused_attention_residual(block_states, partial_block_states, self.query[loop_layer_idx], self.norm.eps)
+        if fused is not None:
+            return fused
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -164,6 +206,9 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
         cache = {}
         setattr(position_ids, _CROSSING_TAPS_ATTR, cache)
     if kernel_size not in cache:
+        if not _has_restart(position_ids):
+            cache[kernel_size] = ()
+            return ()
         positions = position_ids[0]
         index = torch.arange(positions.shape[0], device=positions.device)
         taps = []
@@ -211,6 +256,14 @@ def _short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
+            if (
+                hidden_states.is_cuda
+                and cache is None
+                and conv_mask is None
+                and kwargs.get("seq_idx") is None
+                and self.conv1d.bias is None
+            ):
+                return fused_short_conv(hidden_states, self.conv1d.weight.squeeze(1), self.conv_kernel_size)
             return upstream(
                 self,
                 hidden_states,
@@ -243,6 +296,15 @@ def _dynamic_short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
+            if (
+                hidden_states.is_cuda
+                and cache is None
+                and conv_mask is None
+                and kwargs.get("seq_idx") is None
+            ):
+                batch_size, seq_len, _ = hidden_states.shape
+                dyn = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, self.conv_kernel_size)
+                return fused_dynamic_short_conv(hidden_states, self.static_weight, dyn, self.conv_kernel_size)
             return upstream(
                 self,
                 hidden_states,
@@ -310,7 +372,15 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    verify_upstream_parameters(
+        cls("GatedOutputProjection").forward,
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
     patch_layer_forward(router, _router_forward)
+    patch_layer_forward(cls("RMSNorm"), _rms_norm_forward)
+    patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward)
+    patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(

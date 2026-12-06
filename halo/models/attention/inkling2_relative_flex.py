@@ -15,13 +15,18 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_flag
+from halo.kernels.inkling2_flash_attn import inkling2_triton_attention, supports_inkling2_triton_attention
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
+_TRITON_ATTN_ENABLED = env_flag("HALO_INKLING2_TRITON_ATTN", True)
 
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
+_DOC_SPLIT_ATTR = "_inkling2_relative_flex_doc_split"
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -57,6 +62,15 @@ class _WarmupCall(NamedTuple):
     head_dim: int
     extent: int
     scaling: float
+
+
+def _has_doc_split(position_ids: torch.Tensor) -> bool:
+    """Whether any row in ``position_ids`` resets to position 0 after token 0, cached per forward tensor."""
+    split = getattr(position_ids, _DOC_SPLIT_ATTR, None)
+    if split is None:
+        split = bool(position_ids.shape[-1] > 1 and (position_ids[..., 1:] == 0).any().item())
+        setattr(position_ids, _DOC_SPLIT_ATTR, split)
+    return split
 
 
 def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
@@ -189,10 +203,20 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
             f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
         )
-    if position_ids is None:
-        position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if (
+        _TRITON_ATTN_ENABLED
+        and attention_mask is None
+        and (position_ids is None or not _has_doc_split(position_ids))
+        and supports_inkling2_triton_attention(query, key, value, position_bias, sinks)
+    ):
+        return (
+            inkling2_triton_attention(query, key, value, position_bias, sinks, scaling, sliding_window=sliding_window),
+            None,
+        )
+    if position_ids is None:
+        position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:

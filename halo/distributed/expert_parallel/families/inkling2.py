@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_glu import GluCombine
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 
@@ -31,10 +32,15 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
-        the module would register it as a submodule and leave the class-level ``None`` latch in place."""
+        """Latch the fused softcapped SwiGLU when ``gate_softcap``/``up_softcap`` expose float caps, else the bound
+        ``forward`` (assigning the module would register it as a submodule and leave the class-level latch in place)."""
         self.act_fn = experts.act_fn
-        self._fused_glu_mul = experts.act_fn.forward
+        gate_cap = getattr(getattr(experts.act_fn, "gate_softcap", None), "softcap", None)
+        up_cap = getattr(getattr(experts.act_fn, "up_softcap", None), "softcap", None)
+        if gate_cap is not None and up_cap is not None:
+            self._fused_glu_mul = GluCombine.softcapped_silu(gate_cap, up_cap)
+        else:
+            self._fused_glu_mul = experts.act_fn.forward
 
 
 class EPInkling2LoopMoELayer(EPInkling2MoELayer):

@@ -1,0 +1,831 @@
+"""Fused Triton kernels for Inkling 2 and Inkling-2-Mini: block/message attention residuals without ``cat`` or fp32
+``bmm``, coalesced ``[B, S, D]`` static/dynamic short convolutions, and fused message-gate norm/mix ops."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra.libdevice import tanh
+
+_MAX_RES_H = 8192
+_MIX_BLOCK_H = 512
+_CONV_BLOCK_S = 32
+_CONV_BLOCK_D = 128
+_TANH_MIX_BLOCK = 1024
+
+
+def _row_block_warps(width: int) -> tuple[int, int]:
+    block = triton.next_power_of_2(width)
+    if block <= 1024:
+        return block, 4
+    if block <= 4096:
+        return block, 8
+    return block, 16
+
+
+# ---- 1. Fused Block / Message Attention Residual ----
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks"])
+def _attn_res_stats_kernel(
+    blk_ptr,
+    part_ptr,
+    q_ptr,
+    rstd_ptr,
+    scores_ptr,
+    n_tokens,
+    n_blocks,
+    width,
+    stride_blk_n,
+    stride_blk_k,
+    stride_part_n,
+    stride_q,
+    eps,
+    inv_sqrt_h,
+    NUM_Q: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    n = tl.program_id(0).to(tl.int64)
+    k = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < width
+    if k < n_blocks - 1:
+        x = tl.load(blk_ptr + n * stride_blk_n + k * stride_blk_k + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        x = tl.load(part_ptr + n * stride_part_n + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+    tl.store(rstd_ptr + n * n_blocks + k, rstd)
+    scale = rstd * inv_sqrt_h
+    base_s = (n * n_blocks + k) * NUM_Q
+    for qi in tl.static_range(NUM_Q):
+        qv = tl.load(q_ptr + qi * stride_q + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(scores_ptr + base_s + qi, tl.sum(x * qv, axis=0) * scale)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks"])
+def _attn_res_mix_fwd_kernel(
+    blk_ptr,
+    part_ptr,
+    w_ptr,
+    rstd_ptr,
+    out_ptr,
+    n_tokens,
+    n_blocks,
+    width,
+    stride_blk_n,
+    stride_blk_k,
+    stride_part_n,
+    stride_out_n,
+    stride_out_q,
+    NUM_Q: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    n = tl.program_id(0).to(tl.int64)
+    h0 = tl.program_id(1) * BLOCK_H
+    cols = h0 + tl.arange(0, BLOCK_H)
+    mask = cols < width
+    for qi in tl.static_range(NUM_Q):
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for k in range(n_blocks - 1):
+            r = tl.load(rstd_ptr + n * n_blocks + k)
+            wk = tl.load(w_ptr + (n * n_blocks + k) * NUM_Q + qi) * r
+            xk = tl.load(blk_ptr + n * stride_blk_n + k * stride_blk_k + cols, mask=mask, other=0.0).to(tl.float32)
+            acc += wk * xk
+        r_last = tl.load(rstd_ptr + n * n_blocks + (n_blocks - 1))
+        w_last = tl.load(w_ptr + (n * n_blocks + (n_blocks - 1)) * NUM_Q + qi) * r_last
+        x_last = tl.load(part_ptr + n * stride_part_n + cols, mask=mask, other=0.0).to(tl.float32)
+        acc += w_last * x_last
+        tl.store(out_ptr + n * stride_out_n + qi * stride_out_q + cols, acc, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks"])
+def _attn_res_bwd_stats_kernel(
+    blk_ptr,
+    part_ptr,
+    q_ptr,
+    dy_ptr,
+    dx_dy_ptr,
+    dx_q_ptr,
+    n_tokens,
+    n_blocks,
+    width,
+    stride_blk_n,
+    stride_blk_k,
+    stride_part_n,
+    stride_q,
+    stride_dy_n,
+    stride_dy_q,
+    inv_sqrt_h,
+    NUM_Q: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    n = tl.program_id(0).to(tl.int64)
+    k = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < width
+    if k < n_blocks - 1:
+        x = tl.load(blk_ptr + n * stride_blk_n + k * stride_blk_k + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        x = tl.load(part_ptr + n * stride_part_n + cols, mask=mask, other=0.0).to(tl.float32)
+    base = (n * n_blocks + k) * NUM_Q
+    for qi in tl.static_range(NUM_Q):
+        dy = tl.load(dy_ptr + n * stride_dy_n + qi * stride_dy_q + cols, mask=mask, other=0.0).to(tl.float32)
+        qv = tl.load(q_ptr + qi * stride_q + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(dx_dy_ptr + base + qi, tl.sum(x * dy, axis=0))
+        tl.store(dx_q_ptr + base + qi, tl.sum(x * qv, axis=0) * inv_sqrt_h)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "n_blocks"])
+def _attn_res_bwd_dx_kernel(
+    blk_ptr,
+    part_ptr,
+    q_ptr,
+    dy_ptr,
+    w_ptr,
+    ds_ptr,
+    rstd_ptr,
+    c_ptr,
+    dblk_ptr,
+    dpart_ptr,
+    n_tokens,
+    n_blocks,
+    width,
+    stride_blk_n,
+    stride_blk_k,
+    stride_part_n,
+    stride_q,
+    stride_dy_n,
+    stride_dy_q,
+    stride_dblk_n,
+    stride_dblk_k,
+    stride_dpart_n,
+    inv_sqrt_h,
+    NUM_Q: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    n = tl.program_id(0).to(tl.int64)
+    k = tl.program_id(1).to(tl.int64)
+    h0 = tl.program_id(2) * BLOCK_H
+    cols = h0 + tl.arange(0, BLOCK_H)
+    mask = cols < width
+    if k < n_blocks - 1:
+        x = tl.load(blk_ptr + n * stride_blk_n + k * stride_blk_k + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        x = tl.load(part_ptr + n * stride_part_n + cols, mask=mask, other=0.0).to(tl.float32)
+    r = tl.load(rstd_ptr + n * n_blocks + k)
+    ck = tl.load(c_ptr + n * n_blocks + k)
+    base = (n * n_blocks + k) * NUM_Q
+    d_xhat = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for qi in tl.static_range(NUM_Q):
+        wq = tl.load(w_ptr + base + qi)
+        dsq = tl.load(ds_ptr + base + qi) * inv_sqrt_h
+        dy = tl.load(dy_ptr + n * stride_dy_n + qi * stride_dy_q + cols, mask=mask, other=0.0).to(tl.float32)
+        qv = tl.load(q_ptr + qi * stride_q + cols, mask=mask, other=0.0).to(tl.float32)
+        d_xhat += wq * dy + dsq * qv
+    dx = r * (d_xhat - ck * x)
+    if k < n_blocks - 1:
+        tl.store(dblk_ptr + n * stride_dblk_n + k * stride_dblk_k + cols, dx, mask=mask)
+    else:
+        tl.store(dpart_ptr + n * stride_dpart_n + cols, dx, mask=mask)
+
+
+class _FusedAttentionResidual(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        block_states: torch.Tensor,
+        partial_state: torch.Tensor,
+        queries: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        lead_shape = partial_state.shape[:-1]
+        width = partial_state.shape[-1]
+        n_prev = block_states.shape[-2]
+        n_blocks = n_prev + 1
+        num_q = queries.shape[0]
+        blk = block_states.contiguous().reshape(-1, n_prev, width)
+        part = partial_state.contiguous().reshape(-1, width)
+        q2d = queries.contiguous().reshape(num_q, width)
+        n_tokens = part.shape[0]
+        inv_sqrt_h = width**-0.5
+
+        rstd = torch.empty((n_tokens, n_blocks), device=part.device, dtype=torch.float32)
+        scores = torch.empty((n_tokens, n_blocks, num_q), device=part.device, dtype=torch.float32)
+        block_h, warps = _row_block_warps(width)
+        _attn_res_stats_kernel[(n_tokens, n_blocks)](
+            blk, part, q2d, rstd, scores, n_tokens, n_blocks, width,
+            blk.stride(0), blk.stride(1), part.stride(0), q2d.stride(0),
+            eps, inv_sqrt_h, NUM_Q=num_q, BLOCK_H=block_h, num_warps=warps,
+        )
+        weights = torch.softmax(scores, dim=1)
+        out = torch.empty((n_tokens, num_q, width), device=part.device, dtype=torch.float32)
+        _attn_res_mix_fwd_kernel[(n_tokens, triton.cdiv(width, _MIX_BLOCK_H))](
+            blk, part, weights, rstd, out, n_tokens, n_blocks, width,
+            blk.stride(0), blk.stride(1), part.stride(0), out.stride(0), out.stride(1),
+            NUM_Q=num_q, BLOCK_H=_MIX_BLOCK_H,
+        )
+        ctx.save_for_backward(blk, part, q2d, rstd, weights)
+        ctx.lead_shape = lead_shape
+        ctx.blk_shape = block_states.shape
+        ctx.part_shape = partial_state.shape
+        ctx.q_shape = queries.shape
+        return out.view(*lead_shape, num_q, width)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        blk, part, q2d, rstd, weights = ctx.saved_tensors
+        n_tokens, n_prev, width = blk.shape
+        n_blocks = n_prev + 1
+        num_q = q2d.shape[0]
+        inv_sqrt_h = width**-0.5
+        dy = grad_out.contiguous().reshape(n_tokens, num_q, width)
+
+        dx_dy = torch.empty((n_tokens, n_blocks, num_q), device=part.device, dtype=torch.float32)
+        dx_q = torch.empty((n_tokens, n_blocks, num_q), device=part.device, dtype=torch.float32)
+        block_h, warps = _row_block_warps(width)
+        _attn_res_bwd_stats_kernel[(n_tokens, n_blocks)](
+            blk, part, q2d, dy, dx_dy, dx_q, n_tokens, n_blocks, width,
+            blk.stride(0), blk.stride(1), part.stride(0), q2d.stride(0), dy.stride(0), dy.stride(1),
+            inv_sqrt_h, NUM_Q=num_q, BLOCK_H=block_h, num_warps=warps,
+        )
+        dw = rstd.unsqueeze(-1) * dx_dy
+        ds = weights * (dw - (weights * dw).sum(dim=1, keepdim=True))
+        c = (rstd * rstd / width) * (weights * dx_dy + ds * dx_q).sum(dim=-1)
+
+        dblk = torch.empty_like(blk)
+        dpart = torch.empty_like(part)
+        _attn_res_bwd_dx_kernel[(n_tokens, n_blocks, triton.cdiv(width, _MIX_BLOCK_H))](
+            blk, part, q2d, dy, weights, ds, rstd, c, dblk, dpart, n_tokens, n_blocks, width,
+            blk.stride(0), blk.stride(1), part.stride(0), q2d.stride(0), dy.stride(0), dy.stride(1),
+            dblk.stride(0), dblk.stride(1), dpart.stride(0), inv_sqrt_h, NUM_Q=num_q, BLOCK_H=_MIX_BLOCK_H,
+        )
+        dq = None
+        if ctx.needs_input_grad[2]:
+            coeff = ds * rstd.unsqueeze(-1) * inv_sqrt_h  # [N, K, Q]
+            dq_f = torch.einsum("nkq,nkh->qh", coeff[:, :n_prev], blk.float()) + torch.einsum(
+                "nq,nh->qh", coeff[:, n_prev], part.float()
+            )
+            dq = dq_f.to(q2d.dtype).view(ctx.q_shape)
+        return dblk.view(ctx.blk_shape), dpart.view(ctx.part_shape), dq, None
+
+
+def fused_attention_residual(
+    block_states: torch.Tensor, partial_state: torch.Tensor, queries: torch.Tensor, eps: float
+) -> torch.Tensor | None:
+    """``[lead, Q, H]`` fp32 attention residual over ``[block_states, partial_state]``, or None when unsupported."""
+    width = partial_state.shape[-1]
+    if not partial_state.is_cuda or width > _MAX_RES_H or queries.shape[0] not in (1, 2, 3, 4):
+        return None
+    return _FusedAttentionResidual.apply(block_states, partial_state, queries, eps)
+
+
+# ---- 2. Fused [B, S, D] Static Causal Short Convolution ----
+
+
+@triton.jit(do_not_specialize=["seq_len"])
+def _short_conv_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    batch_size,
+    seq_len,
+    hidden,
+    stride_xb,
+    stride_xs,
+    stride_ob,
+    stride_os,
+    stride_wd,
+    inv_scale,
+    K: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid_bs = tl.program_id(0)
+    num_s_blocks = tl.cdiv(seq_len, BLOCK_S)
+    b = pid_bs // num_s_blocks
+    s0 = (pid_bs % num_s_blocks) * BLOCK_S
+    d = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+    s = s0 + tl.arange(0, BLOCK_S)
+    d_mask = d < hidden
+    s_mask = s < seq_len
+    mask = s_mask[:, None] & d_mask[None, :]
+    x_cur = tl.load(x_ptr + b * stride_xb + s[:, None] * stride_xs + d[None, :], mask=mask, other=0.0)
+    acc = x_cur.to(tl.float32)
+    for lag in tl.static_range(K):
+        w = tl.load(w_ptr + d * stride_wd + (K - 1 - lag), mask=d_mask, other=0.0).to(tl.float32)
+        src_s = s - lag
+        src_mask = (src_s >= 0)[:, None] & mask
+        xv = tl.load(x_ptr + b * stride_xb + src_s[:, None] * stride_xs + d[None, :], mask=src_mask, other=0.0).to(
+            tl.float32
+        )
+        acc += xv * w[None, :]
+    out = (acc * inv_scale).to(x_cur.dtype)
+    tl.store(out_ptr + b * stride_ob + s[:, None] * stride_os + d[None, :], out, mask=mask)
+
+
+@triton.jit(do_not_specialize=["seq_len"])
+def _short_conv_bwd_dx_kernel(
+    dy_ptr,
+    w_ptr,
+    dx_ptr,
+    batch_size,
+    seq_len,
+    hidden,
+    stride_dyb,
+    stride_dys,
+    stride_dxb,
+    stride_dxs,
+    stride_wd,
+    inv_scale,
+    K: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid_bs = tl.program_id(0)
+    num_s_blocks = tl.cdiv(seq_len, BLOCK_S)
+    b = pid_bs // num_s_blocks
+    s0 = (pid_bs % num_s_blocks) * BLOCK_S
+    d = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+    s = s0 + tl.arange(0, BLOCK_S)
+    d_mask = d < hidden
+    s_mask = s < seq_len
+    mask = s_mask[:, None] & d_mask[None, :]
+    dy_cur = tl.load(dy_ptr + b * stride_dyb + s[:, None] * stride_dys + d[None, :], mask=mask, other=0.0)
+    acc = dy_cur.to(tl.float32)
+    for lag in tl.static_range(K):
+        w = tl.load(w_ptr + d * stride_wd + (K - 1 - lag), mask=d_mask, other=0.0).to(tl.float32)
+        dst_s = s + lag
+        dst_mask = (dst_s < seq_len)[:, None] & mask
+        dyv = tl.load(
+            dy_ptr + b * stride_dyb + dst_s[:, None] * stride_dys + d[None, :], mask=dst_mask, other=0.0
+        ).to(tl.float32)
+        acc += dyv * w[None, :]
+    dx = (acc * inv_scale).to(dy_cur.dtype)
+    tl.store(dx_ptr + b * stride_dxb + s[:, None] * stride_dxs + d[None, :], dx, mask=mask)
+
+
+class _FusedShortConv(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, kernel_size: int) -> torch.Tensor:
+        x_c = x.contiguous()
+        w_c = weight.contiguous()
+        batch_size, seq_len, hidden = x_c.shape
+        out = torch.empty_like(x_c)
+        inv_scale = 1.0 / math.sqrt(kernel_size + 1)
+        grid = (batch_size * triton.cdiv(seq_len, _CONV_BLOCK_S), triton.cdiv(hidden, _CONV_BLOCK_D))
+        _short_conv_fwd_kernel[grid](
+            x_c, w_c, out, batch_size, seq_len, hidden,
+            x_c.stride(0), x_c.stride(1), out.stride(0), out.stride(1), w_c.stride(0),
+            inv_scale, K=kernel_size, BLOCK_S=_CONV_BLOCK_S, BLOCK_D=_CONV_BLOCK_D,
+        )
+        ctx.save_for_backward(x_c if weight.requires_grad else torch.empty(0, device=x.device), w_c)
+        ctx.kernel_size = kernel_size
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, w_c = ctx.saved_tensors
+        k = ctx.kernel_size
+        inv_scale = 1.0 / math.sqrt(k + 1)
+        dy_c = grad_out.contiguous()
+        batch_size, seq_len, hidden = dy_c.shape
+        dx = torch.empty_like(dy_c)
+        grid = (batch_size * triton.cdiv(seq_len, _CONV_BLOCK_S), triton.cdiv(hidden, _CONV_BLOCK_D))
+        _short_conv_bwd_dx_kernel[grid](
+            dy_c, w_c, dx, batch_size, seq_len, hidden,
+            dy_c.stride(0), dy_c.stride(1), dx.stride(0), dx.stride(1), w_c.stride(0),
+            inv_scale, K=k, BLOCK_S=_CONV_BLOCK_S, BLOCK_D=_CONV_BLOCK_D,
+        )
+        dw = None
+        if ctx.needs_input_grad[1]:
+            dy_f, x_f = dy_c.float(), x_c.float()
+            dw_f = torch.empty((hidden, k), device=dy_c.device, dtype=torch.float32)
+            for lag in range(k):
+                if lag == 0:
+                    dw_f[:, k - 1] = (dy_f * x_f).sum(dim=(0, 1)) * inv_scale
+                elif lag < seq_len:
+                    dw_f[:, k - 1 - lag] = (dy_f[:, lag:] * x_f[:, :-lag]).sum(dim=(0, 1)) * inv_scale
+                else:
+                    dw_f[:, k - 1 - lag] = 0.0
+            dw = dw_f.to(w_c.dtype)
+        return dx, dw, None
+
+
+def fused_short_conv(x: torch.Tensor, weight: torch.Tensor, kernel_size: int) -> torch.Tensor:
+    """Coalesced ``[B, S, D]`` causal depthwise conv + residual + ``/ sqrt(K + 1)``."""
+    return _FusedShortConv.apply(x, weight, kernel_size)
+
+
+# ---- 3. Fused [B, S, D] Dynamic Short Convolution ----
+
+
+@triton.jit(do_not_specialize=["seq_len"])
+def _dyn_short_conv_fwd_kernel(
+    x_ptr,
+    sw_ptr,
+    dw_ptr,
+    out_ptr,
+    batch_size,
+    seq_len,
+    num_heads,
+    head_dim,
+    stride_xb,
+    stride_xs,
+    stride_ob,
+    stride_os,
+    stride_swk,
+    stride_dwb,
+    stride_dws,
+    stride_dwh,
+    inv_scale,
+    K: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_HD: tl.constexpr,
+):
+    pid_bs = tl.program_id(0)
+    h = tl.program_id(1)
+    num_s_blocks = tl.cdiv(seq_len, BLOCK_S)
+    b = pid_bs // num_s_blocks
+    s0 = (pid_bs % num_s_blocks) * BLOCK_S
+    s = s0 + tl.arange(0, BLOCK_S)
+    hd = tl.arange(0, BLOCK_HD)
+    s_mask = s < seq_len
+    hd_mask = hd < head_dim
+    d = h * head_dim + hd
+    mask = s_mask[:, None] & hd_mask[None, :]
+    x_cur = tl.load(x_ptr + b * stride_xb + s[:, None] * stride_xs + d[None, :], mask=mask, other=0.0)
+    acc = x_cur.to(tl.float32)
+    for lag in tl.static_range(K):
+        sw = tl.load(sw_ptr + lag * stride_swk + d, mask=hd_mask, other=0.0).to(tl.float32)
+        dw = tl.load(dw_ptr + b * stride_dwb + s * stride_dws + h * stride_dwh + lag, mask=s_mask, other=0.0).to(
+            tl.float32
+        )
+        src_s = s - lag
+        src_mask = (src_s >= 0)[:, None] & mask
+        xv = tl.load(x_ptr + b * stride_xb + src_s[:, None] * stride_xs + d[None, :], mask=src_mask, other=0.0).to(
+            tl.float32
+        )
+        acc += xv * (sw[None, :] + dw[:, None])
+    out = (acc * inv_scale).to(x_cur.dtype)
+    tl.store(out_ptr + b * stride_ob + s[:, None] * stride_os + d[None, :], out, mask=mask)
+
+
+@triton.jit(do_not_specialize=["seq_len"])
+def _dyn_short_conv_bwd_kernel(
+    x_ptr,
+    dy_ptr,
+    sw_ptr,
+    dw_ptr,
+    dx_ptr,
+    ddw_ptr,
+    batch_size,
+    seq_len,
+    num_heads,
+    head_dim,
+    stride_xb,
+    stride_xs,
+    stride_dyb,
+    stride_dys,
+    stride_dxb,
+    stride_dxs,
+    stride_swk,
+    stride_dwb,
+    stride_dws,
+    stride_dwh,
+    inv_scale,
+    K: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_HD: tl.constexpr,
+):
+    pid_bs = tl.program_id(0)
+    h = tl.program_id(1)
+    num_s_blocks = tl.cdiv(seq_len, BLOCK_S)
+    b = pid_bs // num_s_blocks
+    s0 = (pid_bs % num_s_blocks) * BLOCK_S
+    s = s0 + tl.arange(0, BLOCK_S)
+    hd = tl.arange(0, BLOCK_HD)
+    s_mask = s < seq_len
+    hd_mask = hd < head_dim
+    d = h * head_dim + hd
+    mask = s_mask[:, None] & hd_mask[None, :]
+    dy_cur = tl.load(dy_ptr + b * stride_dyb + s[:, None] * stride_dys + d[None, :], mask=mask, other=0.0)
+    dy_cur_f = dy_cur.to(tl.float32)
+    acc_dx = dy_cur_f
+    for lag in tl.static_range(K):
+        sw = tl.load(sw_ptr + lag * stride_swk + d, mask=hd_mask, other=0.0).to(tl.float32)
+        # Contribution to d_dynamic_weights[b, s, h, lag] = inv_scale * sum_hd(dy[b, s, d] * x[b, s - lag, d])
+        src_s = s - lag
+        src_mask = (src_s >= 0)[:, None] & mask
+        xv = tl.load(x_ptr + b * stride_xb + src_s[:, None] * stride_xs + d[None, :], mask=src_mask, other=0.0).to(
+            tl.float32
+        )
+        ddw = tl.sum(dy_cur_f * xv, axis=1) * inv_scale
+        tl.store(ddw_ptr + b * stride_dwb + s * stride_dws + h * stride_dwh + lag, ddw, mask=s_mask)
+        # Contribution to dx[b, s, d] from position s + lag
+        dst_s = s + lag
+        dst_s_ok = dst_s < seq_len
+        dst_mask = dst_s_ok[:, None] & mask
+        dw_dst = tl.load(
+            dw_ptr + b * stride_dwb + dst_s * stride_dws + h * stride_dwh + lag, mask=dst_s_ok, other=0.0
+        ).to(tl.float32)
+        dy_dst = tl.load(
+            dy_ptr + b * stride_dyb + dst_s[:, None] * stride_dys + d[None, :], mask=dst_mask, other=0.0
+        ).to(tl.float32)
+        acc_dx += dy_dst * (sw[None, :] + dw_dst[:, None])
+    dx = (acc_dx * inv_scale).to(dy_cur.dtype)
+    tl.store(dx_ptr + b * stride_dxb + s[:, None] * stride_dxs + d[None, :], dx, mask=mask)
+
+
+class _FusedDynamicShortConv(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, static_weight: torch.Tensor, dynamic_weights: torch.Tensor, kernel_size: int
+    ) -> torch.Tensor:
+        x_c = x.contiguous()
+        sw_c = static_weight.contiguous()
+        dw_c = dynamic_weights.contiguous()
+        batch_size, seq_len, hidden = x_c.shape
+        num_heads = dw_c.shape[2]
+        head_dim = hidden // num_heads
+        out = torch.empty_like(x_c)
+        inv_scale = 1.0 / math.sqrt(2 * kernel_size + 1)
+        block_hd = triton.next_power_of_2(head_dim)
+        grid = (batch_size * triton.cdiv(seq_len, _CONV_BLOCK_S), num_heads)
+        _dyn_short_conv_fwd_kernel[grid](
+            x_c, sw_c, dw_c, out, batch_size, seq_len, num_heads, head_dim,
+            x_c.stride(0), x_c.stride(1), out.stride(0), out.stride(1),
+            sw_c.stride(0), dw_c.stride(0), dw_c.stride(1), dw_c.stride(2),
+            inv_scale, K=kernel_size, BLOCK_S=_CONV_BLOCK_S, BLOCK_HD=block_hd,
+        )
+        ctx.save_for_backward(x_c, sw_c, dw_c)
+        ctx.kernel_size = kernel_size
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, sw_c, dw_c = ctx.saved_tensors
+        k = ctx.kernel_size
+        inv_scale = 1.0 / math.sqrt(2 * k + 1)
+        dy_c = grad_out.contiguous()
+        batch_size, seq_len, hidden = dy_c.shape
+        num_heads = dw_c.shape[2]
+        head_dim = hidden // num_heads
+        dx = torch.empty_like(dy_c)
+        ddw = torch.empty_like(dw_c)
+        block_hd = triton.next_power_of_2(head_dim)
+        grid = (batch_size * triton.cdiv(seq_len, _CONV_BLOCK_S), num_heads)
+        _dyn_short_conv_bwd_kernel[grid](
+            x_c, dy_c, sw_c, dw_c, dx, ddw, batch_size, seq_len, num_heads, head_dim,
+            x_c.stride(0), x_c.stride(1), dy_c.stride(0), dy_c.stride(1), dx.stride(0), dx.stride(1),
+            sw_c.stride(0), dw_c.stride(0), dw_c.stride(1), dw_c.stride(2),
+            inv_scale, K=k, BLOCK_S=_CONV_BLOCK_S, BLOCK_HD=block_hd,
+        )
+        dsw = None
+        if ctx.needs_input_grad[1]:
+            dy_f, x_f = dy_c.float(), x_c.float()
+            dsw_f = torch.empty((k, hidden), device=dy_c.device, dtype=torch.float32)
+            for lag in range(k):
+                if lag == 0:
+                    dsw_f[0] = (dy_f * x_f).sum(dim=(0, 1)) * inv_scale
+                elif lag < seq_len:
+                    dsw_f[lag] = (dy_f[:, lag:] * x_f[:, :-lag]).sum(dim=(0, 1)) * inv_scale
+                else:
+                    dsw_f[lag] = 0.0
+            dsw = dsw_f.to(sw_c.dtype)
+        return dx, dsw, ddw, None
+
+
+def fused_dynamic_short_conv(
+    x: torch.Tensor, static_weight: torch.Tensor, dynamic_weights: torch.Tensor, kernel_size: int
+) -> torch.Tensor:
+    """Coalesced ``[B, S, D]`` dynamic short conv + residual + ``/ sqrt(2K + 1)``."""
+    return _FusedDynamicShortConv.apply(x, static_weight, dynamic_weights, kernel_size)
+
+
+# ---- 4. Fused MessageGate Primitives ----
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _dual_rms_norm_cat_fwd_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    rstd_a_ptr,
+    rstd_b_ptr,
+    n_rows,
+    width,
+    stride_a,
+    stride_b,
+    stride_out,
+    eps,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    half = tl.program_id(1)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < width
+    if half == 0:
+        x = tl.load(a_ptr + row * stride_a + cols, mask=mask, other=0.0).to(tl.float32)
+        r = tl.math.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+        tl.store(rstd_a_ptr + row, r)
+        tl.store(out_ptr + row * stride_out + cols, x * r, mask=mask)
+    else:
+        x = tl.load(b_ptr + row * stride_b + cols, mask=mask, other=0.0).to(tl.float32)
+        r = tl.math.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+        tl.store(rstd_b_ptr + row, r)
+        tl.store(out_ptr + row * stride_out + width + cols, x * r, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _dual_rms_norm_cat_bwd_kernel(
+    a_ptr,
+    b_ptr,
+    dy_ptr,
+    rstd_a_ptr,
+    rstd_b_ptr,
+    da_ptr,
+    db_ptr,
+    n_rows,
+    width,
+    stride_a,
+    stride_b,
+    stride_dy,
+    stride_da,
+    stride_db,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    half = tl.program_id(1)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < width
+    if half == 0:
+        x = tl.load(a_ptr + row * stride_a + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
+        r = tl.load(rstd_a_ptr + row)
+        dx = r * (dy - x * (tl.sum(dy * x, axis=0) * (r * r / width)))
+        tl.store(da_ptr + row * stride_da + cols, dx, mask=mask)
+    else:
+        x = tl.load(b_ptr + row * stride_b + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + row * stride_dy + width + cols, mask=mask, other=0.0).to(tl.float32)
+        r = tl.load(rstd_b_ptr + row)
+        dx = r * (dy - x * (tl.sum(dy * x, axis=0) * (r * r / width)))
+        tl.store(db_ptr + row * stride_db + cols, dx, mask=mask)
+
+
+class _DualRMSNormCat(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+        shape = a.shape
+        width = shape[-1]
+        a2d = a.contiguous().reshape(-1, width)
+        b2d = b.contiguous().reshape(-1, width)
+        n_rows = a2d.shape[0]
+        out = torch.empty((n_rows, 2 * width), device=a.device, dtype=out_dtype)
+        rstd_a = torch.empty((n_rows,), device=a.device, dtype=torch.float32)
+        rstd_b = torch.empty((n_rows,), device=a.device, dtype=torch.float32)
+        block_h, warps = _row_block_warps(width)
+        _dual_rms_norm_cat_fwd_kernel[(n_rows, 2)](
+            a2d, b2d, out, rstd_a, rstd_b, n_rows, width,
+            a2d.stride(0), b2d.stride(0), out.stride(0), eps, BLOCK_H=block_h, num_warps=warps,
+        )
+        ctx.save_for_backward(a2d, b2d, rstd_a, rstd_b)
+        ctx.shape = shape
+        return out.view(*shape[:-1], 2 * width)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        a2d, b2d, rstd_a, rstd_b = ctx.saved_tensors
+        n_rows, width = a2d.shape
+        dy2d = grad_out.contiguous().reshape(n_rows, 2 * width)
+        da = torch.empty_like(a2d)
+        db = torch.empty_like(b2d)
+        block_h, warps = _row_block_warps(width)
+        _dual_rms_norm_cat_bwd_kernel[(n_rows, 2)](
+            a2d, b2d, dy2d, rstd_a, rstd_b, da, db, n_rows, width,
+            a2d.stride(0), b2d.stride(0), dy2d.stride(0), da.stride(0), db.stride(0),
+            BLOCK_H=block_h, num_warps=warps,
+        )
+        return da.view(ctx.shape), db.view(ctx.shape), None, None
+
+
+def fused_dual_rms_norm_cat(a: torch.Tensor, b: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+    """``torch.cat([rms_norm(a), rms_norm(b)], dim=-1).to(out_dtype)`` in one kernel."""
+    return _DualRMSNormCat.apply(a, b, eps, out_dtype)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _tanh_mix_fwd_kernel(fg_ptr, mg_ptr, h_ptr, m_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n_elements
+    fg = tanh(tl.load(fg_ptr + off, mask=mask).to(tl.float32))
+    mg = tanh(tl.load(mg_ptr + off, mask=mask).to(tl.float32))
+    h = tl.load(h_ptr + off, mask=mask).to(tl.float32)
+    m = tl.load(m_ptr + off, mask=mask).to(tl.float32)
+    tl.store(out_ptr + off, (1.0 - fg) * h + mg * m, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _tanh_mix_bwd_kernel(
+    fg_ptr, mg_ptr, h_ptr, m_ptr, dy_ptr, dfg_ptr, dmg_ptr, dh_ptr, dm_ptr, n_elements, BLOCK: tl.constexpr
+):
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n_elements
+    fg = tanh(tl.load(fg_ptr + off, mask=mask).to(tl.float32))
+    mg = tanh(tl.load(mg_ptr + off, mask=mask).to(tl.float32))
+    h = tl.load(h_ptr + off, mask=mask).to(tl.float32)
+    m = tl.load(m_ptr + off, mask=mask).to(tl.float32)
+    dy = tl.load(dy_ptr + off, mask=mask).to(tl.float32)
+    tl.store(dfg_ptr + off, -dy * h * (1.0 - fg * fg), mask=mask)
+    tl.store(dmg_ptr + off, dy * m * (1.0 - mg * mg), mask=mask)
+    tl.store(dh_ptr + off, dy * (1.0 - fg), mask=mask)
+    tl.store(dm_ptr + off, dy * mg, mask=mask)
+
+
+class _TanhMix(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, fg: torch.Tensor, mg: torch.Tensor, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        fg_c, mg_c, h_c, m_c = fg.contiguous(), mg.contiguous(), h.contiguous(), m.contiguous()
+        out = torch.empty(h_c.shape, device=h_c.device, dtype=torch.float32)
+        n = out.numel()
+        if n > 0:
+            _tanh_mix_fwd_kernel[(triton.cdiv(n, _TANH_MIX_BLOCK),)](
+                fg_c, mg_c, h_c, m_c, out, n, BLOCK=_TANH_MIX_BLOCK
+            )
+        ctx.save_for_backward(fg_c, mg_c, h_c, m_c)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        fg_c, mg_c, h_c, m_c = ctx.saved_tensors
+        dy_c = grad_out.contiguous()
+        dfg = torch.empty_like(fg_c)
+        dmg = torch.empty_like(mg_c)
+        dh = torch.empty_like(h_c)
+        dm = torch.empty_like(m_c)
+        n = dy_c.numel()
+        if n > 0:
+            _tanh_mix_bwd_kernel[(triton.cdiv(n, _TANH_MIX_BLOCK),)](
+                fg_c, mg_c, h_c, m_c, dy_c, dfg, dmg, dh, dm, n, BLOCK=_TANH_MIX_BLOCK
+            )
+        return dfg, dmg, dh, dm
+
+
+def fused_tanh_mix(fg: torch.Tensor, mg: torch.Tensor, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+    """``(1 - tanh(fg)) * h + tanh(mg) * m`` in fp32 in one Triton kernel."""
+    return _TanhMix.apply(fg, mg, h, m)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _gated_sigmoid_mul_fwd_kernel(x_ptr, g_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n_elements
+    x = tl.load(x_ptr + off, mask=mask)
+    g = tl.load(g_ptr + off, mask=mask).to(tl.float32)
+    tl.store(out_ptr + off, (x.to(tl.float32) * tl.sigmoid(g)).to(x.dtype), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _gated_sigmoid_mul_bwd_kernel(x_ptr, g_ptr, dy_ptr, dx_ptr, dg_ptr, n_elements, BLOCK: tl.constexpr):
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n_elements
+    x = tl.load(x_ptr + off, mask=mask).to(tl.float32)
+    g = tl.load(g_ptr + off, mask=mask).to(tl.float32)
+    dy = tl.load(dy_ptr + off, mask=mask).to(tl.float32)
+    s = tl.sigmoid(g)
+    tl.store(dx_ptr + off, dy * s, mask=mask)
+    tl.store(dg_ptr + off, dy * x * s * (1.0 - s), mask=mask)
+
+
+class _GatedSigmoidMul(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        x_c, g_c = x.contiguous(), gate.contiguous()
+        out = torch.empty_like(x_c)
+        n = x_c.numel()
+        if n > 0:
+            _gated_sigmoid_mul_fwd_kernel[(triton.cdiv(n, _TANH_MIX_BLOCK),)](x_c, g_c, out, n, BLOCK=_TANH_MIX_BLOCK)
+        ctx.save_for_backward(x_c, g_c)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, g_c = ctx.saved_tensors
+        dy_c = grad_out.contiguous()
+        dx = torch.empty_like(x_c)
+        dg = torch.empty_like(g_c)
+        n = dy_c.numel()
+        if n > 0:
+            _gated_sigmoid_mul_bwd_kernel[(triton.cdiv(n, _TANH_MIX_BLOCK),)](
+                x_c, g_c, dy_c, dx, dg, n, BLOCK=_TANH_MIX_BLOCK
+            )
+        return dx, dg
+
+
+def fused_gated_sigmoid_mul(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """``(x.float() * sigmoid(gate.float())).to(x.dtype)`` in one Triton kernel without fp32 intermediates."""
+    if x.is_cuda and x.shape == gate.shape:
+        return _GatedSigmoidMul.apply(x, gate)
+    return (x.float() * torch.sigmoid(gate.float())).to(x.dtype)
