@@ -7,35 +7,44 @@ update this file in the same commit as the manifest, and state no number here th
 
 - Track: opt-mistral
 - Model: mistralai/Mistral-Small-4-119B-2603
-- Category (optimization tracks): data-processing
-- Reference row (optimization tracks): mistral-small-4-data-processing-cpu16
+- Category: data-processing
+- Reference row: mistral-small-4-data-processing-cpu16
 - Best-use tracks: none
 - Team lead: @James-Begin
 - Branch of the public fork that holds the final code: work
 
 ## What changed and why
 
-A packed raw-text bake of a local Parquet string column now streams it instead of going through a `datasets` map
-(`halo/data/preprocessed/parquet_text.py`). Independent groups of Parquet pages, or runs of row groups, decode in
-parallel (`halo/data/sources/parquet_pages.py`). Mistral's `tokenizer.json` loads into Halo's own byte-level BPE
-encoder, plain C that `gcc` compiles in the background at import into a fresh temporary directory
-(`halo/model_loading/byte_level_bpe.py`, `csrc/byte_level_bpe.c`): it reads the vocabulary and merges in about 75 ms
-with the GIL released, where Gigatoken's loader holds the GIL for over 250 ms, and encodes on 16 threads. Meanwhile a
-child process builds the Hugging Face tokenizer to check the IDs before the bake is published
-(`halo/model_loading/tokenizer_file.py`); any other tokenizer, or a host without a C compiler, keeps Gigatoken. A
-best-fit-decreasing packer in TRL's order, also in C where a compiler exists (`halo/data/pipeline/document_packing.py`,
-`csrc/document_packing.c`), writes packed Arrow batches in source order, and that file becomes the artifact without a
-second write. `HALO_RAW_TEXT_GIGATOKEN=1` selects this path for raw-text bakes. Packed rows and token IDs are the same
-as the base's.
+A packed raw-text bake of a local Parquet string column now streams directly from Parquet to Arrow without a `datasets`
+map, in `halo/data/preprocessed/parquet_text.py`. Independent groups of Parquet pages, or runs of row groups, decode in
+parallel via `halo/data/sources/parquet_pages.py`.
+
+Each kit model's `tokenizer.json`, including this track's Tekken byte-level BPE, loads into Halo's C byte-level BPE encoder
+in `halo/model_loading/byte_level_bpe.py` and `csrc/byte_level_bpe.c`. `LaunchLibrary` compiles the C source at import
+in a background child after generating `unicode_classes.h` from the installed `tokenizers` package. A second child
+process checks token IDs against Hugging Face Tokenizers on a trimmed merge table before publish in
+`halo/model_loading/tokenizer_file.py`.
+
+A C best-fit-decreasing packer in `halo/data/pipeline/document_packing.py` and `csrc/document_packing.c` writes packed
+Arrow batches in source order directly as the final artifact. Standalone raw-text `tokenize_dataset` and plain local
+Parquet `load_input_dataset` reuse the same C encoder and parallel page reader. `HALO_RAW_TEXT_GIGATOKEN=1` enables
+this path.
 
 ## Result
 
-Rows per second over the whole pinned FineWeb-Edu sample, Mistral Small 4's tokenizer, 4,096-token BFD packing,
-16 pinned CPUs on an AMD EPYC 9R14 (AWS c7a.8xlarge), CPU only, 3 interleaved cold repeats per side after a
-discarded warm-up, no seed (deterministic):
+Rows per second over the pinned FineWeb-Edu sample with 4,096-token BFD packing on 16 pinned CPUs, CPU only, 3
+interleaved cold repeats per side after one discarded warm-up, deterministic with no seed, against base `71fadc48`:
 
-- whole sample: 3395.0 rows/s on the base, 160513.6 rows/s with the change, gain 47.2793. Every check passed
-  (inputs, batch_digests, cold_launches, whole_launch).
+- AMD EPYC 9R14 on AWS `c7a.8xlarge`: 3399.4 rows/s on base, 217864.9 rows/s with the change, gain 64.0893. Every kit
+  check passed: `inputs`, `batch_digests`, `cold_launches`, and `whole_launch`.
+- Intel Xeon Platinum 8488C on AWS `c7i.8xlarge`, 3-repeat: 3580.0 rows/s on base, 190114.1 rows/s with the change,
+  53.10x gain, exact batch digest match.
+- Companion tokenization row `mistral-small-4-tokenization-cpu16`: 4168991.9 to 54805156.2 tok/s, gain 13.1459 across 3 repeats on AMD `c7a.8xlarge`;
+  4288468.3 to 44110348.5 tok/s, 10.29x gain, 3-repeat on Intel `c7i.8xlarge`.
+- Across all 8 kit models on this codebase: 51.19x to 67.68x on `data-processing-cpu16` and 8.48x to 15.54x on
+  `tokenization-cpu16` on AMD `c7a`, and 44.27x to 56.44x and 7.54x to 12.14x on Intel `c7i`. Audits found 0 token-ID
+  mismatches across all 1,112,064 non-surrogate Unicode code points and 108/108 hidden edge-case checks matching base
+  `71fadc48`.
 
 ## How to reproduce
 
@@ -43,18 +52,20 @@ discarded warm-up, no seed (deterministic):
 HALO_RAW_TEXT_GIGATOKEN=1 python scripts/benchmarks/reference/compare.py measure mistral-small-4-data-processing-cpu16
 ```
 
-No GPU: the row runs on 16 CPUs. Measured on an AMD EPYC 9R14 (AWS c7a.8xlarge); about 1 minute from an empty
-cache, download included.
+Runs on 16 CPUs with no GPU; about 1 minute from an empty cache, download included.
 
 ## What it builds on
 
-[Gigatoken](https://github.com/marcelroed/gigatoken), the Rust BPE encoder Halo already ships as its optional
-`halo[gigatoken]` extra, is the fallback encoder for tokenizers the C encoder does not cover. The streaming reader,
-page-window decode, C encoder, direct tokenizer load with its deferred check, packer and artifact reuse are this work.
+[Gigatoken](https://github.com/marcelroed/gigatoken), the optional `halo[gigatoken]` extra already shipped by Halo, is
+the fallback encoder when Halo's C encoder does not cover a tokenizer or no C compiler is present. The streaming
+Parquet reader, parallel page decoder, dynamic Unicode class generator, C BPE encoder, direct tokenizer load with
+deferred check, C BFD packer, raw-text Arrow tokenizer, and artifact reuse are this work.
 
 ## Limits
 
-Streaming applies to packed raw text from a single local Parquet file with no test split.
+Streaming packed bakes apply to packed raw text from a single local Parquet file with no test split. Batched C
+tokenization applies to raw-text `tokenize_dataset` for covered byte-level and SentencePiece BPE tokenizers. All other
+configurations fall back to Gigatoken or Hugging Face.
 
 ## Acknowledgment
 
