@@ -7,7 +7,6 @@ import json
 import random
 import subprocess
 import sys
-import unicodedata
 
 import awkward as ak
 import pyarrow as pa
@@ -152,6 +151,9 @@ def test_ids_match_hugging_face_on_every_path(compiled, ignore_merges, split):
     rows = tokenizer.encode_batch(sliced)
     assert rows.type.content.content == ak.types.NumpyType("uint32")
     assert rows.to_list() == expected[7:507]
+    # Filtering nulls in Arrow leaves an all-valid bitmap; encode_batch must accept the resulting optional layout.
+    nullable = pa.array([None, *texts[:16]], type=pa.large_string()).filter(pa.array([False] + [True] * 16))
+    assert tokenizer.encode_batch(ak.from_arrow(nullable)).to_list() == expected[:16]
 
 
 @pytest.mark.parametrize("split", SPLITS.values(), ids=SPLITS.keys())
@@ -304,12 +306,33 @@ def test_nothing_compiles_without_the_raw_text_flag(monkeypatch):
     assert bpe._start_build() is None
 
 
-@pytest.mark.skipif(unicodedata.unidata_version != "15.0.0", reason="the table holds the image's Unicode 15.0")
-def test_unicode_table_is_current(tmp_path):
+@pytest.mark.parametrize("split", [bpe.O200K_SPLIT, bpe.QWEN_SPLIT], ids=["o200k", "qwen"])
+def test_unicode_tables_match_tokenizers_across_version_boundaries(compiled, split):
+    """Rust ``tokenizers`` uses a newer Unicode version for regex classes (e.g. Unicode 16.0 Garay digits) and an older
+    table for NFC combining classes (e.g. Arabic Extended-A and Lao marks) than Python 3.12's ``unicodedata``."""
+    reference = _train(False, split)
+    tokenizer = bpe.load_byte_level_bpe(reference.to_str().encode())
+    assert tokenizer is not None
+    # Characters where Python 3.12 Unicode 15.0 disagrees with tokenizers' regex or NFC normalizer.
+    probes = [
+        "1\U00010d40234",  # Garay digit U+10D40 (Unicode 16.0 \p{N}) inside o200k \p{N}{1,3}
+        "!!\u1c89 !!\U0002ebf0 !!\u0897",  # Unicode 15.1/16.0 \p{Lu}, \p{Lo}, \p{M}
+        "\u0eb8\u0eba \u0898\u0899 \u1ac1\u1ac3 \u1dc2\u1dfa",  # ccc=0 in tokenizers NFC, nonzero in Unicode 15.0
+        "\U00010f48\U00010f4b \U00011839\U0001183a \U0001e4ec\U0001e4ee",
+        "\U00011935\U00011930 \U00011938",  # Dives Akuru composition absent from tokenizers NFC
+    ]
+    expected = [encoding.ids for encoding in reference.encode_batch(probes, add_special_tokens=False)]
+    assert tokenizer.encode_batch(probes, parallel=False).to_list() == expected
+    assert tokenizer.encode_batch(probes, parallel=4).to_list() == expected
+
+
+def test_unicode_table_generator_runs_standalone(tmp_path):
     csrc = bpe._SOURCE.parent
     output = tmp_path / "unicode_classes.h"
     subprocess.run([sys.executable, str(csrc / "generate_unicode_classes.py"), str(output)], check=True)
-    assert output.read_text() == (csrc / "unicode_classes.h").read_text()
+    text = output.read_text()
+    assert "#define UNICODE_CLASS_RANGES " in text
+    assert "#define UNICODE_COMPOSITIONS_COUNT " in text
 
 
 if __name__ == "__main__":
