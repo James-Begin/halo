@@ -277,25 +277,27 @@ A packed Gigatoken bake of a local Parquet string column with no requested test 
 directly, writing Gigatoken's native token buffers to Arrow without Python lists. The reader decodes independent
 groups of pages, or else the file's row groups, in parallel, in windows of at most the column's compressed bytes over
 the decoder count (up to 16) and 32 MiB, so the first wave of decoders covers a file of up to 512 MiB; packing
-preserves source order across them. When the
-bake can use all available CPUs, Gigatoken parallelizes encoding in its native thread pool instead of using
-multiple Python workers. Plain local `tokenizer.json` assets load directly, and their IDs are checked against
-Hugging Face Tokenizers before the bake is published. That covers a tokenizer class that only rebuilds the file's
-pipeline in its constructor (`GemmaTokenizer`, `Qwen2Tokenizer`) once the pipeline it builds and the added tokens it
-keeps match the file's; tokenizer overrides or a selected Tekken backend use Transformers.
+preserves source order across them. Plain local Parquet files without custom feature metadata decode into Arrow in
+parallel the same way in `load_input_dataset`. When the bake uses Halo's C encoder it scales directly to the worker
+count; otherwise, when the bake can use all available CPUs, Gigatoken parallelizes encoding in its native thread pool
+instead of using multiple Python workers. Plain local `tokenizer.json` assets load directly, and their IDs are checked
+against Hugging Face Tokenizers before the bake is published. That covers a tokenizer class that only rebuilds the
+file's pipeline in its constructor (`GemmaTokenizer`, `Qwen2Tokenizer`) once the pipeline it builds and the added tokens
+it keeps match the file's; tokenizer overrides or a selected Tekken backend use Transformers.
 
 A byte-level BPE file that splits on the Tekken regex (Mistral, Nemotron), the o200k one (gpt-oss, Inkling 2, Muse
-Glimmer) or Qwen's after NFC, and a SentencePiece-style file (Gemma: spaces become U+2581, no split, byte fallback),
-load into Halo's own C encoder instead of Gigatoken (`halo/model_loading/byte_level_bpe.py`, `csrc/byte_level_bpe.c`).
+Glimmer, Muse Spark) or Qwen's after NFC, and a SentencePiece-style file (Gemma: spaces become U+2581, no split, byte
+fallback), load into Halo's own C encoder instead of Gigatoken (`halo/model_loading/byte_level_bpe.py`,
+`csrc/byte_level_bpe.c`), both for streamed packed bakes and for raw-text `tokenize_dataset` calls.
 Its loader reads the vocabulary, then the merges in parallel chunks, in 30 to 100 ms where Gigatoken's `from_json`
 holds the GIL for 250 to 570 ms. Its threads share one cache of short pieces, each thread filling its own share of the
-slots, and keep longer ones in caches of their own. A SentencePiece segment is one BPE word, which the encoder splits where a U+2581 run starts or next to an ASCII
-non-letter, unless a vocabulary entry spans that point there. Any other file, or a host without a C compiler, keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0`
-turns it off. The Hugging Face check of this encoder builds the file with only the merges whose result occurs in its
-normalized probe texts (`ByteLevelBPE.reference_payload`): BPE merges only tokens that sit side by side in a piece, so
-the probes encode as with every merge, in a fraction of the time.
-`unicode_classes.h` holds the image's Unicode 15.0 classes and NFC tables; `csrc/generate_unicode_classes.py` rewrites
-it.
+slots, and keep longer ones in caches of their own. A SentencePiece segment is one BPE word, which the encoder splits
+where a U+2581 run starts or next to an ASCII non-letter, unless a vocabulary entry spans that point there. Any other
+file, or a host without a C compiler, keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0` turns it off. The Hugging Face check of
+this encoder builds the file with only the merges whose result occurs in its normalized probe texts
+(`ByteLevelBPE.reference_payload`): BPE merges only tokens that sit side by side in a piece, so the probes encode as
+with every merge, in a fraction of the time. `csrc/generate_unicode_classes.py` generates `unicode_classes.h` into the
+build directory from the installed `tokenizers` regex and NFC tables before compiling `byte_level_bpe.c`.
 
 Under `HALO_RAW_TEXT_GIGATOKEN` the best-fit decreasing packer (`halo/data/pipeline/document_packing.py`) runs its layout and EOS
 gather in `csrc/document_packing.c` instead of 1.4 ms of Python per 1,000 documents, and keeps the Python path where no

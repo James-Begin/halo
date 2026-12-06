@@ -1,10 +1,11 @@
-"""Bounded, ordered raw-text tokenization and packing directly from a local Parquet column, and the packed
-stream's reuse as the saved artifact."""
+"""Bounded, ordered raw-text tokenization and packing directly from a local Parquet column, parallel local Parquet
+reading, batched Arrow raw-text tokenization, and reuse of a streamed Arrow shard."""
 
 import errno
 import functools
 import glob
 import json
+import logging
 import os
 import shutil
 import stat
@@ -15,7 +16,8 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
-from itertools import islice, pairwise
+from itertools import islice
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -37,16 +39,21 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.sources.parquet_pages import read_text_page_metadata, row_group_windows
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
 from halo.hardware import available_cpu_count
+from halo.model_loading.byte_level_bpe import ByteLevelBPE
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
-from halo.model_loading.tokenizer_file import GigatokenDocumentTokenizer
+from halo.model_loading.tokenizer_file import GigatokenDocumentTokenizer, find_raw_document_encoder
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
+
+logger = logging.getLogger(__name__)
 
 # Encode several packing units per native call, but keep the original packing boundaries after rejection.
 _READ_BATCH_ROWS = 4 * PACK_BATCH_ROWS
+_TOKENIZE_BATCH_ROWS = 16 * PACK_BATCH_ROWS
 _READ_AHEAD_BATCHES = 4
-# Serial calls per decode window on a SentencePiece backend. On the 16-CPU reference row 4 beat 1, 2, 3, 8 and 16:
-# fewer leave CPUs idle, and more run slower.
-_SERIAL_SLICES = 4
+# How long Arrow's jemalloc pool holds a freed page before it returns the page to the kernel.
+_JEMALLOC_DECAY_MS = 10_000
+# Ceiling on a single local Parquet file decoded in parallel into a cached Arrow file before streaming falls back.
+_MAX_PARALLEL_PARQUET_BYTES = 1 << 30
 
 
 @dataclass(frozen=True)
@@ -87,12 +94,29 @@ def _parquet_batches(reader: pq.ParquetFile, config: PreprocessingConfig) -> Ite
 
 
 @contextmanager
+def _jemalloc_pool() -> Iterator[None]:
+    # Windows, token lists and packed rows are allocated and freed on different threads all bake long. Arrow's
+    # jemalloc pool reuses their pages while it holds them; the default mimalloc pool returns freed pages to the kernel
+    # within milliseconds, and each one faults in again. The decay applies to arenas jemalloc creates from here on.
+    if "jemalloc" not in pa.supported_memory_backends():
+        yield
+        return
+    previous = pa.default_memory_pool()
+    pa.jemalloc_set_decay_ms(_JEMALLOC_DECAY_MS)
+    pa.set_memory_pool(pa.jemalloc_memory_pool())
+    try:
+        yield
+    finally:
+        pa.set_memory_pool(previous)
+
+
+@contextmanager
 def prefetch_parquet_text(source: ParquetTextSource, config: PreprocessingConfig) -> Iterator[ParquetTextSource]:
     """Decode source-ordered windows ahead of tokenizer setup and encoding: independent page groups where the layout
     permits, else runs of the file's own row groups. A file that fits one window, or a row group that alone decodes
     past one, is read in bounded batches."""
     workers = min(available_cpu_count(), max(1, resolve_map_num_proc(config.num_proc)))
-    with pq.ParquetFile(source.path, memory_map=True) as reader:
+    with _jemalloc_pool(), pq.ParquetFile(source.path, memory_map=True) as reader:
         # Decoders use the CPUs that the single-threaded tokenizer build leaves idle; at most 16 windows are read
         # ahead.
         decode_workers = min(workers, 16)
@@ -128,6 +152,87 @@ def prefetch_parquet_text(source: ParquetTextSource, config: PreprocessingConfig
             yield ParquetTextSource(source.path, source.column_names, reader, decoded())
 
 
+def find_local_parquet_dataset(path: str) -> DatasetDict | None:
+    """Read a plain local Parquet file in parallel into a memory-mapped Arrow cache file, or ``None`` when the file
+    carries Hugging Face feature metadata, nested columns, or exceeds the parallel-decode size budget."""
+    kind, _, key = parse_dataset_source(path)
+    if kind != "local" or data_file_builder(key) != "parquet" or glob.has_magic(key) or not os.path.isfile(key):
+        return None
+    workers = min(available_cpu_count(), 16)
+    if workers < 2:
+        return None
+    with _jemalloc_pool(), pq.ParquetFile(key, memory_map=True) as reader:
+        schema = reader.schema_arrow
+        if (
+            b"huggingface" in (schema.metadata or {})
+            or any(pa.types.is_nested(field.type) for field in schema)
+            or reader.metadata.num_rows == 0
+        ):
+            return None
+        uncompressed = sum(reader.metadata.row_group(i).total_byte_size for i in range(reader.metadata.num_row_groups))
+        if uncompressed > _MAX_PARALLEL_PARQUET_BYTES:
+            return None
+        column_plans: list[tuple[str, pa.DataType, pq.FileMetaData | None, list[list[int]] | None]] = []
+        has_parallel_pages = False
+        for field in schema:
+            if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
+                meta = read_text_page_metadata(key, reader, field.name, workers)
+                windows = row_group_windows(meta, field.name, workers) if meta is not None else None
+                if windows is not None and len(windows) >= 2:
+                    has_parallel_pages = True
+                    column_plans.append((field.name, field.type, meta, windows))
+                    continue
+            column_plans.append((field.name, field.type, None, None))
+        if not has_parallel_pages and reader.metadata.num_row_groups < 2:
+            return None
+
+        with ExitStack() as readers, ThreadPoolExecutor(max_workers=workers) as pool:
+            local = threading.local()
+
+            def read_window(meta: pq.FileMetaData, name: str, indexes: list[int]) -> pa.Array:
+                cache = getattr(local, "files", None)
+                if cache is None:
+                    cache = local.files = {}
+                pf = cache.get(id(meta))
+                if pf is None:
+                    pf = cache[id(meta)] = readers.enter_context(pq.ParquetFile(key, metadata=meta, memory_map=True))
+                col = pf.read_row_groups(indexes, columns=[name], use_threads=False).column(0)
+                return col.chunk(0) if col.num_chunks == 1 else col.combine_chunks()
+
+            def read_whole(name: str) -> pa.ChunkedArray:
+                with pq.ParquetFile(key, memory_map=True) as pf:
+                    return pf.read(columns=[name], use_threads=False).column(0)
+
+            futures = []
+            for name, dtype, meta, windows in column_plans:
+                if meta is not None and windows is not None:
+                    futures.append((name, dtype, [pool.submit(read_window, meta, name, w) for w in windows]))
+                else:
+                    futures.append((name, dtype, pool.submit(read_whole, name)))
+
+            arrays = []
+            for _name, dtype, item in futures:
+                col = pa.chunked_array([f.result() for f in item]) if isinstance(item, list) else item.result()
+                if col.type != dtype:
+                    col = col.cast(dtype)
+                arrays.append(col)
+
+        table = pa.table(arrays, schema=schema)
+        path_out: str | None = None
+        try:
+            with (
+                tempfile.NamedTemporaryFile(dir=ensure_cache_dir(), suffix=".arrow", delete=False) as file,
+                pa.ipc.new_stream(file, schema) as writer,
+            ):
+                path_out = file.name
+                writer.write_table(table)
+            return DatasetDict({"train": Dataset.from_file(path_out, split="train")})
+        except BaseException:
+            if path_out is not None and os.path.exists(path_out):
+                os.unlink(path_out)
+            raise
+
+
 def _ordered_batches(pool: ThreadPoolExecutor, fn, batches: Iterable, limit: int) -> Iterator:
     pending = deque()
     for batch in batches:
@@ -145,7 +250,7 @@ def _encode_batch(
     *,
     cap: int | None,
     keep_empty: bool,
-    parallel: bool | None,
+    parallel: bool | int | None,
 ) -> pa.ListArray:
     texts = batch.column(0)
     lengths = pc.binary_length(texts)
@@ -154,15 +259,67 @@ def _encode_batch(
     return tokenizer.encode_document_ids(texts, cap, eos_id, parallel=parallel, keep_empty=keep_empty)
 
 
-def _slices(batches: Iterable[pa.RecordBatch], parts: int) -> Iterator[pa.RecordBatch]:
-    # Slices hold equal text bytes, not equal rows, so a slice of long documents does not finish last.
-    for batch in batches:
-        if not batch.num_rows:
-            continue
-        ends = np.cumsum(pc.binary_length(batch.column(0)).fill_null(0).to_numpy())
-        cuts = np.searchsorted(ends, ends[-1] * np.arange(1, parts) // parts, side="right").tolist()
-        bounds = [0, *cuts, batch.num_rows]
-        yield from (batch.slice(start, end - start) for start, end in pairwise(bounds) if end > start)
+def tokenize_text_dataset(
+    dataset: Dataset, tokenizer: Any, config: PreprocessingConfig, split_name: str
+) -> Dataset | None:
+    """Tokenize a raw-text Arrow dataset in batches through Halo's C byte-level BPE, or ``None`` when the C encoder
+    does not cover the config or tokenizer."""
+    if (
+        config.mode != "text"
+        or config.tokenizer_backend != "gigatoken"
+        or config.train_on_completions_only
+        or config.text_field not in dataset.column_names
+    ):
+        return None
+    feature = dataset.features.get(config.text_field)
+    if not isinstance(feature, Value) or feature.dtype not in ("string", "large_string"):
+        return None
+    dtype = dataset.data.schema.field(config.text_field).type
+    if not (pa.types.is_string(dtype) or pa.types.is_large_string(dtype)):
+        return None
+    encoder = find_raw_document_encoder(tokenizer)
+    if encoder is None:
+        return None
+
+    eos_id = encoder.eos_token_id if config.append_eos else None
+    truncated = config.max_length - 1 if eos_id is not None else config.max_length
+    cap = None if config.pack_sequences else truncated
+    workers = min(available_cpu_count(), max(1, resolve_map_num_proc(config.num_proc)))
+    schema = pa.schema([("input_ids", pa.list_(pa.int32())), ("attention_mask", pa.list_(pa.int8()))])
+    count = len(dataset)
+    kept = 0
+    logger.info(f"Tokenizing {split_name} split ({count} examples)...")
+    path_out: str | None = None
+    try:
+        with (
+            _jemalloc_pool(),
+            tempfile.NamedTemporaryFile(dir=ensure_cache_dir(), suffix=".arrow", delete=False) as file,
+            pa.ipc.new_stream(file, schema) as writer,
+        ):
+            path_out = file.name
+            arrow_ds = dataset.select_columns([config.text_field]).with_format("arrow")
+            for table in arrow_ds.iter(batch_size=_TOKENIZE_BATCH_ROWS):
+                for batch in table.to_batches():
+                    ids = _encode_batch(encoder, eos_id, batch, cap=cap, keep_empty=False, parallel=workers)
+                    if not len(ids):
+                        continue
+                    kept += len(ids)
+                    ones = pa.array(np.ones(len(ids.values), dtype=np.int8))
+                    mask = pa.ListArray.from_arrays(ids.offsets, ones)
+                    writer.write_batch(pa.record_batch([ids, mask], schema=schema))
+        if count > 0 and kept == 0:
+            raise ValueError(
+                f"Every example in the '{split_name}' split was dropped during tokenization "
+                f"({count} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
+                f"or an assistant_message_template that does not match the rendered assistant turn, "
+                f"not max_length={config.max_length}. Inspect one raw example against the config."
+            )
+        report_rejected_rows(count, kept, f"tokenization of '{split_name}' (rows over max_length={config.max_length})")
+        return Dataset.from_file(path_out)
+    except BaseException:
+        if path_out is not None and os.path.exists(path_out):
+            os.unlink(path_out)
+        raise
 
 
 def _pack_units(encoded: Iterable[pa.ListArray]) -> Iterator[pa.Table]:
@@ -192,16 +349,12 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
     eos_id = tokenizer.eos_token_id if config.append_eos else None
     available = available_cpu_count()
     workers = min(available, max(1, resolve_map_num_proc(config.num_proc)))
-    # Threads serialize on one native tokenizer, so a budget of most of the host goes to Rayon's pool, which spans it;
-    # never nest it inside several Python workers.
-    native_parallel = workers > 1 and 2 * workers > available
-    # Concurrent serial calls on Gigatoken's SentencePiece backend run without a lock and finish sooner than its own
-    # parallel batch, so each window is split into a few serial calls that run on a thread per worker instead.
-    split = native_parallel and type(getattr(getattr(encoder, "native", None), "backend", None)).__name__ == (
-        "SentencePieceTokenizer"
-    )
-    encode_workers = workers if split else 1 if native_parallel else min(workers, _READ_AHEAD_BATCHES)
-    parallel = None if native_parallel and not split else False
+    c_bpe = isinstance(getattr(encoder, "native", None), ByteLevelBPE)
+    # Threads serialize on one native tokenizer, so Halo's C BPE scales directly to `workers`, while Gigatoken's Rayon
+    # pool spans the host only when the bake holds most of it.
+    native_parallel = c_bpe or (workers > 1 and 2 * workers > available)
+    encode_workers = 1 if native_parallel else min(workers, _READ_AHEAD_BATCHES)
+    parallel: bool | int | None = workers if c_bpe else (None if native_parallel else False)
     if config.packing_strategy == "bfd":
         encode = functools.partial(
             _encode_batch,
@@ -222,8 +375,6 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
         batches = source.batches
         if batches is None:
             batches = _parquet_batches(parquet, config)
-        if split:
-            batches = _slices(batches, _SERIAL_SLICES)
         kept = 0
 
         # A buffered Python file coalesces the IPC writer's small writes.

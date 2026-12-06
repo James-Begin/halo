@@ -5,12 +5,10 @@ it covers the file, else Gigatoken), verified against the tokenizer the Transfor
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +20,7 @@ from transformers.models.auto.tokenization_auto import tokenizer_class_from_name
 from transformers.tokenization_utils_tokenizers import TokenizersBackend
 from transformers.utils import is_mistral_common_available
 
-from halo.model_loading.byte_level_bpe import ByteLevelBPE, load_byte_level_bpe
+from halo.model_loading.byte_level_bpe import load_byte_level_bpe
 from halo.model_loading.tokenizer_backend import MAX_SPECIAL_TOKEN_PROBES, PROBE_TEXTS, encode_gigatoken_documents
 
 try:
@@ -77,7 +75,7 @@ class GigatokenDocumentTokenizer:
         cap: int | None,
         eos_id: int | None,
         *,
-        parallel: bool | None = None,
+        parallel: bool | int | None = None,
         keep_empty: bool = False,
     ) -> pa.ListArray:
         return encode_gigatoken_documents(self.native, texts, cap, eos_id, parallel, keep_empty)
@@ -130,39 +128,21 @@ class UnsupportedFileDocumentTokenizer(ValueError):
 def _load_document_encoders(
     payload: bytes, eos: str | None, specials: list[str], added: dict, probes: list[str], rebuilt: str | None
 ) -> Iterator[tuple[Any, Callable[[], dict | None]]]:
-    """Build the native encoder and, in a child process, the Hugging Face reference that checks it. The child starts
-    first, so its interpreter and Tokenizers import overlap the native load, and reads its snapshot on a signal: the
-    file trimmed to the merges the probes can use, or the whole file before Gigatoken's constructor holds the GIL."""
+    """Build the native encoder and, in a child process, the Hugging Face reference that checks it. Gigatoken's
+    constructor holds the GIL, so the child starts first; Halo's encoder loads first and hands the child the file
+    trimmed to the merges the probes can use."""
     script = Path(__file__).with_name("tokenizer_file_reference.py")
+    native = load_byte_level_bpe(payload)
+    # A seekable input lets the child read the whole snapshot while the native call holds the GIL.
     with tempfile.TemporaryFile() as snapshot, tempfile.TemporaryFile() as output:
-        signal_in, signal_out = os.pipe()
-        command = [sys.executable, str(script), str(signal_in)]
-        try:
-            reference = subprocess.Popen(command, stdin=snapshot, stdout=output, pass_fds=(signal_in,))
-        except BaseException:
-            os.close(signal_out)
-            raise
-        finally:
-            os.close(signal_in)
-        # The signal closes before the child is awaited, so a failed load ends the child too.
-        with reference, open(signal_out, "wb", buffering=0) as signal, ThreadPoolExecutor(1) as writer:
-
-            def hand_over(native: ByteLevelBPE | None) -> None:
-                snapshot.write(json.dumps((eos, specials, added, probes, rebuilt)).encode() + b"\n")
-                body = payload if native is None else native.reference_payload(payload, [*probes, eos or ""])
-                snapshot.write(body)
-                snapshot.seek(0)  # the child's input shares this offset
-                signal.write(b"\n")
-
-            native = load_byte_level_bpe(payload)
-            # The snapshot is written beside the first encodes; the native call that trims it releases the GIL.
-            handed = writer.submit(hand_over, native)
-            if native is None:
-                handed.result()  # before Gigatoken's constructor holds the GIL
-                native = gigatoken.Tokenizer.from_json(payload)
+        snapshot.write(json.dumps((eos, specials, added, probes, rebuilt)).encode() + b"\n")
+        snapshot.write(native.reference_payload(payload, [*probes, eos or ""]) if native is not None else payload)
+        snapshot.seek(0)
+        command = [sys.executable, str(script)]
+        with subprocess.Popen(command, stdin=snapshot, stdout=output) as reference:
+            native = native or gigatoken.Tokenizer.from_json(payload)
 
             def reference_result() -> dict | None:
-                handed.result()
                 status = reference.wait()
                 if status:
                     raise subprocess.CalledProcessError(status, command)
@@ -170,6 +150,27 @@ def _load_document_encoders(
                 return json.load(output)
 
             yield native, reference_result
+
+
+def find_raw_document_encoder(tokenizer: Any) -> GigatokenDocumentTokenizer | None:
+    """Build Halo's byte-level BPE from an already-loaded fast tokenizer for raw-document encoding, verified on the
+    probe set against ``tokenizer``, or ``None`` when the C encoder does not cover it."""
+    if isinstance(tokenizer, GigatokenDocumentTokenizer):
+        return tokenizer
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or backend.encode_special_tokens or getattr(tokenizer, "split_special_tokens", False):
+        return None
+    native = load_byte_level_bpe(backend.to_str().encode())
+    if native is None:
+        return None
+    specials = [token for token in getattr(tokenizer, "all_special_tokens", ()) if isinstance(token, str)]
+    probes = [*PROBE_TEXTS, " text between ".join(specials[:MAX_SPECIAL_TOKEN_PROBES])]
+    expected = [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in probes]
+    if [native.encode(text).tolist() for text in probes] != expected:
+        raise ValueError(
+            f"byte-level BPE backend diverges from the HF tokenizer ({tokenizer.name_or_path}) on a raw-text probe."
+        )
+    return GigatokenDocumentTokenizer(native, tokenizer.eos_token_id, len(tokenizer))
 
 
 @contextmanager

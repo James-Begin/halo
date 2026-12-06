@@ -57,8 +57,6 @@ def _vocabulary_size(reference: Tokenizer) -> int:
 
 
 def main() -> None:
-    if not os.read(int(sys.argv[1]), 1):
-        return  # the parent's load failed before it wrote the snapshot
     eos, specials, configured, probes, rebuilt = json.loads(sys.stdin.buffer.readline())
     reference = Tokenizer.from_buffer(sys.stdin.buffer.read())
     decoder = reference.get_added_tokens_decoder()
