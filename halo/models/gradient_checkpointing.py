@@ -16,6 +16,8 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.selective_gc import active_selective_gc
+
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -256,6 +258,27 @@ _stock_layer_call = GradientCheckpointingLayer.__call__
 @functools.wraps(_stock_layer_call)
 def _call_with_gradient_carrying_input(self, *args, **kwargs):
     if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+        controller = active_selective_gc()
+        if controller is not None and controller.mode != "idle" and not in_backward_pass():
+            call_idx = controller.next_call_index()
+            if controller.should_skip_call(call_idx):
+                self.gradient_checkpointing = False
+                try:
+                    return _stock_layer_call(self, *args, **kwargs)
+                finally:
+                    self.gradient_checkpointing = True
+            if controller.mode == "calibrate":
+                orig_gc_func = getattr(self, "_gradient_checkpointing_func", None)
+                args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
+                if orig_gc_func is not None:
+                    self._gradient_checkpointing_func = controller.wrap_for_calibration(
+                        orig_gc_func, call_idx, in_backward_pass, controller._device
+                    )
+                    try:
+                        return _stock_layer_call(self, *args, **kwargs)
+                    finally:
+                        self._gradient_checkpointing_func = orig_gc_func
+                return _stock_layer_call(self, *args, **kwargs)
         args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
     return _stock_layer_call(self, *args, **kwargs)
 

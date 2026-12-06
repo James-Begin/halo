@@ -5,6 +5,7 @@ import logging
 from typing import Any, ClassVar, Literal
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from halo.checkpoint.parallel.adapters import reject_adapters_over_drawn_weights
@@ -50,6 +51,7 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.models.selective_gc import SelectiveGCController, selective_gc_enabled
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -108,6 +110,15 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
+
+
+def _sync_min_int(value: int, device: torch.device) -> int:
+    """Rank-minimum integer across the default process group (no-op when uninitialized or world size is 1)."""
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return value
+    tensor = torch.tensor(value, dtype=torch.int64, device=device)
+    dist.all_reduce(tensor, op=dist.ReduceOp.MIN)
+    return int(tensor.item())
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -307,6 +318,15 @@ class DistributedTrainerMixin(
         self._window_end_armed = True
         self._warned_empty_labels = False
         self._memory_margin_checked = False
+        self._selective_gc = SelectiveGCController(
+            enabled=(
+                selective_gc_enabled()
+                and not parallelism_config.is_pp_mode
+                and not parallelism_config.has_ep_group
+                and not parallelism_config.is_cp_mode
+            ),
+            sync_min=_sync_min_int,
+        )
 
         type(self).reject_undeclared_axes(cp_size=parallelism_config.cp_size, pp_size=parallelism_config.pp_size)
         reject_pp_named_optimizer(training_args, parallelism_config)
@@ -629,8 +649,13 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        input_ids = inputs.get("input_ids") if isinstance(inputs, dict) else None
+        step_tokens = int(input_ids.numel()) if isinstance(input_ids, torch.Tensor) else 0
+        # Inputs still sit on CPU until super().training_step() calls _prepare_inputs(); read device off the model.
+        step_device = next((p.device for p in model.parameters()), torch.device("cpu"))
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            with self._selective_gc.step(self.state.global_step, step_tokens, step_device):
+                loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.

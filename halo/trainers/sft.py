@@ -14,6 +14,11 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.liger.cross_entropy import (
+    fused_sft_head_enabled,
+    fused_sft_head_scope,
+    install_fused_sft_head,
+)
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -148,6 +153,39 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._fused_sft_head_checked: dict[int, bool] = {}
+
+    def _use_fused_sft_head(self, model, inputs, prediction_loss_only: bool | None) -> bool:
+        """Whether this micro-batch can score through :func:`fused_sft_head_loss` without materializing logits."""
+        if (
+            not fused_sft_head_enabled()
+            or self.LOSS_READS_LOGITS
+            or self.parallelism_config.tp_size > 1
+            or self.parallelism_config.is_pp_mode
+            or self.aux_loss_enabled
+            or self.label_smoother is not None
+            or self.compute_loss_func is not None
+            or getattr(self.args, "loss_type", "nll") != "nll"
+            or inputs.get("labels") is None
+        ):
+            return False
+        if not self.model.training and not (
+            self.args.prediction_loss_only
+            or (
+                self.compute_metrics is None
+                and self.preprocess_logits_for_metrics is None
+                and prediction_loss_only is not False
+            )
+        ):
+            return False
+        base = base_transformers_model(model)
+        key = id(base)
+        if key not in self._fused_sft_head_checked or not getattr(base.forward, "_halo_fused_sft_head", False):
+            # Re-install if HF Trainer's train()-time Liger pass replaced base.forward after a previous install.
+            if key in self._fused_sft_head_checked and not self._fused_sft_head_checked[key]:
+                return False
+            self._fused_sft_head_checked[key] = install_fused_sft_head(base)
+        return self._fused_sft_head_checked[key]
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -167,10 +205,17 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
+            use_fused_head = self._use_fused_sft_head(model, inputs, prediction_loss_only)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
-                loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-                )
+                if use_fused_head:
+                    with fused_sft_head_scope():
+                        loss, outputs = Trainer.compute_loss(
+                            self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                        )
+                else:
+                    loss, outputs = Trainer.compute_loss(
+                        self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                    )
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
         _record_loss_metrics(

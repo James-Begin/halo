@@ -104,6 +104,12 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = self._global_norm_clip("Expert-parallel", sync, defer_to_optimizer=True)
 
+    def _install_deferred_clip(self) -> None:
+        """Hand the clip coefficient to AdamWBF16 on single-GPU and plain DP runs, skipping ``_foreach_mul_``."""
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+            "Deferred", lambda _params: None, defer_to_optimizer=True
+        )
+
     def _install_tp_clip(self) -> None:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
         together. Replicated grads are TP-averaged first, else the weights and the norm diverge across the TP group."""
