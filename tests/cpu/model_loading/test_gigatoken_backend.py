@@ -14,6 +14,8 @@ from huggingface_hub import try_to_load_from_cache
 from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import BPE
+from transformers import AutoTokenizer
+from transformers.tokenization_utils_tokenizers import TokenizersBackend
 
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -27,7 +29,7 @@ from halo.model_loading.tokenizer_backend import (
     install_processor_backend,
     resolve_tokenizer_backend,
 )
-from halo.model_loading.tokenizer_file import open_file_document_tokenizer
+from halo.model_loading.tokenizer_file import UnsupportedFileDocumentTokenizer, open_file_document_tokenizer
 from halo.model_loading.tokenizer_setup import configure_run_tokenizer
 from tests.common.models import MISTRAL3_119B_MOE, PINNED_REVISIONS, QWEN2_5_VL_3B, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_processor, load_cached_tokenizer
@@ -107,6 +109,78 @@ def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_p
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
     (tmp_path / "added_tokens.json").write_text('{"legacy special": 131072}', encoding="utf-8")
     assert _file_tokenizer(tmp_path) is None
+
+    # With an added_tokens_decoder Transformers ignores the legacy files, and adds the decoder's tokens again.
+    first = json.loads((tmp_path / "tokenizer.json").read_text())["added_tokens"][0]
+    entry = {field: first[field] for field in ("content", "single_word", "lstrip", "rstrip", "normalized", "special")}
+    settings.update(tokenizer_class="PreTrainedTokenizerFast", added_tokens_decoder={str(first["id"]): entry})
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    assert _file_tokenizer(tmp_path) is not None
+    entry["lstrip"] = not entry["lstrip"]
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    with pytest.raises(UnsupportedFileDocumentTokenizer):
+        _file_tokenizer(tmp_path)
+
+    # Transformers adds each named special again with default flags.
+    del settings["added_tokens_decoder"]
+    (tmp_path / "added_tokens.json").unlink()
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    model = json.loads((tmp_path / "tokenizer.json").read_text())
+    for token in model["added_tokens"]:
+        if token["content"] == hf_tokenizer.eos_token:
+            token["lstrip"] = True
+    (tmp_path / "tokenizer.json").write_text(json.dumps(model), encoding="utf-8")
+    with pytest.raises(UnsupportedFileDocumentTokenizer):
+        _file_tokenizer(tmp_path)
+
+
+def test_file_document_tokenizer_checks_a_rebuilt_pipeline(tmp_path):
+    """Qwen2Tokenizer rebuilds its pipeline from the file's vocabulary and merges, and adds back only the configured
+    tokens: the direct build must match what the class builds."""
+    pytest.importorskip("gigatoken")
+    hf_tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        cached = try_to_load_from_cache(QWEN3_0_6B, name)
+        assert isinstance(cached, str)
+        shutil.copyfile(cached, tmp_path / name)
+    assert json.loads((tmp_path / "tokenizer_config.json").read_text())["tokenizer_class"] == "Qwen2Tokenizer"
+    texts = ["a document with words", " 東京🚀\u00e9", "<|im_start|>user<think>x</think>"]
+    with open_file_document_tokenizer(str(tmp_path)) as tokenizer:
+        assert tokenizer is not None
+        actual = tokenizer.encode_document_ids(texts, 64, None, parallel=False)
+        assert actual.to_pylist() == hf_tokenizer(texts, add_special_tokens=False)["input_ids"]
+
+    original = (tmp_path / "tokenizer.json").read_text()
+    pipeline = json.loads(original)
+    pipeline["normalizer"] = None
+    (tmp_path / "tokenizer.json").write_text(json.dumps(pipeline), encoding="utf-8")
+    with pytest.raises(UnsupportedFileDocumentTokenizer):
+        _file_tokenizer(tmp_path)
+
+    # The class keeps no added token its configuration does not name.
+    pipeline = json.loads(original)
+    last = pipeline["added_tokens"][-1]
+    pipeline["added_tokens"].append({**last, "id": last["id"] + 1, "content": "<|unconfigured|>"})
+    (tmp_path / "tokenizer.json").write_text(json.dumps(pipeline), encoding="utf-8")
+    with pytest.raises(UnsupportedFileDocumentTokenizer):
+        _file_tokenizer(tmp_path)
+
+    # Without an eos_token the class supplies its own, which the direct loader would never append.
+    (tmp_path / "tokenizer.json").write_text(original, encoding="utf-8")
+    settings = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    del settings["eos_token"]
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(settings), encoding="utf-8")
+    assert AutoTokenizer.from_pretrained(str(tmp_path)).eos_token == "<|endoftext|>"
+    assert _file_tokenizer(tmp_path) is None
+
+
+def test_rebuilt_pipeline_leaves_a_constructor_it_cannot_call_to_transformers(monkeypatch):
+    class NeedsVocabulary(TokenizersBackend):
+        def __init__(self, vocab, merges, **kwargs):
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(tf, "tokenizer_class_from_name", lambda name: NeedsVocabulary)
+    assert tf._rebuilt_pipeline({"tokenizer_class": "NeedsVocabulary"}) is None
 
 
 def _file_tokenizer(directory):
