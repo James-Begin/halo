@@ -4,6 +4,7 @@ policies every loaded model takes."""
 import logging
 import os
 
+from peft.tuners.lora.layer import Linear as PeftLoraLinear
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -19,6 +20,7 @@ from transformers.models.auto.modeling_auto import (
 
 import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
 from halo.checkpoint.model_card import HUB_TAGS
+from halo.kernels.fused_lora import fused_lora_enabled, fused_peft_lora_forward
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.backend_setup import (
@@ -41,10 +43,12 @@ from halo.models.attention.selection import (
     verify_live_sinks_carried,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
@@ -178,6 +182,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     calls, so a wide-head model keeps the SDPA pin under it."""
     # Else a padded batch on Hopper loses optimizer steps to NaN query gradients, under any label that reaches SDPA.
     ensure_cudnn_sdpa_off_on_affected_hopper()
+    if fused_lora_enabled() and PeftLoraLinear.forward is not fused_peft_lora_forward:
+        patch_layer_forward(PeftLoraLinear, fused_peft_lora_forward)
     if attn_implementation == "sdpa" and has_head_dim_beyond_flash(model_config):
         patch_sdpa_for_wide_heads()
     # Else each forward's mask construction reads whether position_ids hold packed documents, for a mask flash ignores.
@@ -194,6 +200,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
+    if model_type_matches(model_config, "muse_glimmer"):
+        apply_muse_glimmer_patches()
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
         apply_muse_spark_patches()
