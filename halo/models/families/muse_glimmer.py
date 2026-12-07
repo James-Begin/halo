@@ -9,7 +9,7 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F
 import transformers.models.muse_glimmer.modeling_muse_glimmer as muse_glimmer_modeling
-from liger_kernel.transformers.rope import liger_rotary_pos_emb
+from liger_kernel.ops.rope import LigerRopeFunction
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
@@ -47,7 +47,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
 
 def _apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     if q.is_cuda:
-        return liger_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+        return LigerRopeFunction.apply(q, k, cos, sin, None, unsqueeze_dim)
     return _UPSTREAM_APPLY_ROPE(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 

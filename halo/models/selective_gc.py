@@ -1,6 +1,6 @@
 """Memory-aware selective activation checkpointing: calibrates per-layer-call recompute activation bytes on step 2 under
 full checkpointing, then skips checkpointing on the largest suffix of layer calls (standard or looped) that fits within
-a safe fraction of device VRAM, with closed-loop peak verification."""
+a safe fraction of device VRAM, with closed-loop peak verification across full gradient-accumulation windows."""
 
 from __future__ import annotations
 
@@ -33,6 +33,11 @@ def active_selective_gc() -> SelectiveGCController | None:
     return getattr(_local, "controller", None)
 
 
+def _peak_memory_bytes(device: torch.device) -> int:
+    """Worst of allocated and reserved peak VRAM so caching-allocator overhead cannot push the step into OOM."""
+    return max(torch.cuda.max_memory_allocated(device), torch.cuda.max_memory_reserved(device))
+
+
 def _choose_suffix_skip_count(recompute_bytes: list[int], headroom: int) -> int:
     """Largest suffix of layer calls whose padded activation memory fits within ``headroom``. Uncheckpointing a suffix
     ensures backward frees all uncheckpointed activations before the first checkpointed layer recomputes."""
@@ -50,8 +55,8 @@ def _choose_suffix_skip_count(recompute_bytes: list[int], headroom: int) -> int:
 
 
 class SelectiveGCController:
-    """Tracks per-step checkpointed layer calls, calibrates activation memory on step 2, and selectively skips
-    checkpointing on a safe suffix of layer calls from step 3 onward."""
+    """Tracks per-step checkpointed layer calls, calibrates activation memory across step 2's full gradient-accumulation
+    window, and selectively skips checkpointing on a safe suffix of layer calls from step 3 onward."""
 
     def __init__(
         self,
@@ -69,10 +74,19 @@ class SelectiveGCController:
         self._total_calls = 0
         self._skip_count = 0
         self._calibrated_tokens = 0
+        self._calibrated_sizes: list[int] = []
         self._base_peak = 0
         self._target_peak = 0
+        self._hard_limit = 0
         self._device = torch.device("cpu")
         self._recompute_bytes: dict[int, int] = {}
+        self._window_step: int | None = None
+        self._window_state = self._state
+        self._window_calibrated_calls: int | None = None
+        self._window_calls_consistent = True
+        self._window_did_skip = False
+        self._microbatch_idx = 0
+        self._did_skip_in_step = False
 
     @property
     def mode(self) -> str:
@@ -86,6 +100,22 @@ class SelectiveGCController:
     def total_calls(self) -> int:
         return self._total_calls
 
+    @property
+    def microbatch_idx(self) -> int:
+        return self._microbatch_idx
+
+    @property
+    def did_skip_in_step(self) -> bool:
+        return self._did_skip_in_step
+
+    def disable_on_oom(self) -> None:
+        """Permanently revert to full checkpointing after an OOM during a selectively-uncheckpointed step."""
+        self._state = "disabled"
+        self._mode = "idle"
+        self._skip_count = 0
+        self._window_step = None
+        self._did_skip_in_step = False
+
     def next_call_index(self) -> int:
         idx = self._call_idx
         self._call_idx = idx + 1
@@ -95,7 +125,17 @@ class SelectiveGCController:
         self._recompute_bytes[call_idx] = max(nbytes, self._recompute_bytes.get(call_idx, 0))
 
     def should_skip_call(self, call_idx: int) -> bool:
-        return self._mode == "active" and self._skip_count > 0 and call_idx >= self._total_calls - self._skip_count
+        if self._mode != "active" or self._skip_count <= 0 or call_idx < self._total_calls - self._skip_count:
+            return False
+        if (
+            self._hard_limit > 0
+            and self._device.type == "cuda"
+            and torch.cuda.memory_allocated(self._device) >= self._hard_limit
+        ):
+            return False
+        self._did_skip_in_step = True
+        self._window_did_skip = True
+        return True
 
     def wrap_for_calibration(
         self, orig_gc_func: Callable, call_idx: int, in_backward_fn: Callable[[], bool], device: torch.device
@@ -119,53 +159,66 @@ class SelectiveGCController:
 
         return measuring_gc_func
 
+    def _sync(self, value: int, device: torch.device) -> int:
+        return self._sync_min(value, device) if self._sync_min is not None else value
+
     def _finish_calibration(self, device: torch.device) -> None:
-        self._total_calls = self._call_idx
-        if self._total_calls == 0:
-            self._state = "disabled"
-            return
+        self._total_calls = self._window_calibrated_calls or 0
         total_bytes = torch.cuda.get_device_properties(device).total_memory
         self._target_peak = min(int(total_bytes * self._mem_fraction), max(0, total_bytes - _MIN_FREE_BYTES))
-        self._base_peak = torch.cuda.max_memory_allocated(device)
+        self._hard_limit = int(total_bytes * _BACKOFF_TRIGGER_FRACTION)
+        self._base_peak = _peak_memory_bytes(device)
         fallback = max(self._recompute_bytes.values(), default=0)
-        if fallback <= 0:
+        if not self._window_calls_consistent or self._total_calls == 0 or self._calibrated_tokens <= 0 or fallback <= 0:
+            local_skip = -1
+        else:
+            self._calibrated_sizes = [self._recompute_bytes.get(i, fallback) for i in range(self._total_calls)]
+            headroom = max(0, self._target_peak - self._base_peak)
+            local_skip = _choose_suffix_skip_count(self._calibrated_sizes, headroom)
+        # Unconditional collective so every rank stays in lockstep on the state machine.
+        synced = self._sync(local_skip, device)
+        if synced < 0:
+            self._skip_count = 0
             self._state = "disabled"
-            return
-        sizes = [self._recompute_bytes.get(i, fallback) for i in range(self._total_calls)]
-        headroom = max(0, self._target_peak - self._base_peak)
-        skip = _choose_suffix_skip_count(sizes, headroom)
-        self._skip_count = self._sync_min(skip, device) if self._sync_min is not None else skip
-        if self._skip_count == 0:
+        elif synced == 0:
+            self._skip_count = 0
             self._state = "locked"
             self._log_locked(self._base_peak, total_bytes)
         else:
+            self._skip_count = synced
             self._state = "verify_step3"
 
     def _finish_verify(self, device: torch.device, *, allow_refine: bool) -> None:
         total_bytes = torch.cuda.get_device_properties(device).total_memory
-        peak = torch.cuda.max_memory_allocated(device)
+        peak = _peak_memory_bytes(device)
         backoff_limit = int(total_bytes * _BACKOFF_TRIGGER_FRACTION)
+        proposed = self._skip_count
         if peak > backoff_limit:
             backed_off = max(0, int(self._skip_count * 0.75))
-            self._skip_count = self._sync_min(backed_off, device) if self._sync_min is not None else backed_off
-            self._state = "verify_step4" if allow_refine else "locked"
-            if self._state == "locked":
-                self._log_locked(peak, total_bytes)
-            return
-        if allow_refine and 0 < self._skip_count < self._total_calls:
-            delta = max(0, peak - self._base_peak)
+            if backed_off == self._skip_count and self._skip_count > 0:
+                backed_off = self._skip_count - 1
+            proposed = backed_off
+        elif allow_refine and self._window_did_skip and 0 < self._skip_count < self._total_calls:
             extra_room = self._target_peak - peak
-            if delta == 0:
-                candidate = min(self._total_calls, self._skip_count * 2)
-            else:
-                avg_actual = delta / self._skip_count
-                add = int(extra_room / (avg_actual * _PADDING_FACTOR)) if extra_room > 1.5 * avg_actual else 0
-                candidate = min(self._total_calls, self._skip_count + add, self._skip_count * 2)
-            refined = self._sync_min(candidate, device) if self._sync_min is not None else candidate
-            if refined > self._skip_count:
-                self._skip_count = refined
-                self._state = "verify_step4"
-                return
+            if extra_room > 0:
+                delta = peak - self._base_peak
+                if delta > 0:
+                    avg_actual = delta / self._skip_count
+                    add = int(extra_room / (avg_actual * _PADDING_FACTOR)) if extra_room > 1.5 * avg_actual else 0
+                    proposed = min(self._total_calls, self._skip_count + add, self._skip_count * 2)
+                else:
+                    # Peak stayed flat (e.g. dominated by head GEMM); use calibrated per-layer costs instead of
+                    # blindly doubling so refinement cannot jump straight into OOM.
+                    remaining = self._calibrated_sizes[: self._total_calls - self._skip_count]
+                    add = _choose_suffix_skip_count(remaining, extra_room)
+                    proposed = min(self._total_calls, self._skip_count + min(add, max(1, self._skip_count // 2)))
+        # Every rank participates unconditionally and observes the same (old, new) pair, keeping states identical.
+        old_skip = self._skip_count
+        new_skip = self._sync(proposed, device)
+        self._skip_count = new_skip
+        if allow_refine and new_skip != old_skip and new_skip > 0:
+            self._state = "verify_step4"
+            return
         self._state = "locked"
         self._log_locked(peak, total_bytes)
 
@@ -178,24 +231,42 @@ class SelectiveGCController:
             )
 
     @contextlib.contextmanager
-    def step(self, global_step: int, tokens: int, device: torch.device) -> Iterator[None]:
+    def step(
+        self, global_step: int, tokens: int, device: torch.device, *, sync_gradients: bool = True
+    ) -> Iterator[None]:
         """Scope one micro-batch ``training_step``. Step 0 stays untouched (optimizer states not yet allocated); step 1
-        calibrates per-call recompute memory; step 2+ uncheckpoints the safe suffix when ``tokens <= calibrated``."""
+        calibrates across its full gradient-accumulation window; step 2+ uncheckpoints the safe suffix when
+        ``0 < tokens <= calibrated`` and only transitions calibration/verify states on ``sync_gradients``."""
+        self._did_skip_in_step = False
         if self._state == "disabled" or global_step < 1 or device.type != "cuda":
             yield
             return
         prev = getattr(_local, "controller", None)
-        state = self._state
-        self._call_idx = 0
-        if state == "pending":
-            self._mode = "calibrate"
-            self._calibrated_tokens = tokens
-            self._recompute_bytes.clear()
-            torch.cuda.reset_peak_memory_stats(device)
-        elif tokens <= self._calibrated_tokens and self._skip_count > 0:
-            self._mode = "active"
-            if state in ("verify_step3", "verify_step4"):
+        if self._window_step != global_step:
+            self._window_step = global_step
+            self._window_state = self._state
+            self._microbatch_idx = 0
+            self._window_calls_consistent = True
+            self._window_calibrated_calls = None
+            self._window_did_skip = False
+            if self._window_state == "pending":
+                self._calibrated_tokens = 0
+                self._recompute_bytes.clear()
                 torch.cuda.reset_peak_memory_stats(device)
+            elif self._window_state in ("verify_step3", "verify_step4"):
+                torch.cuda.reset_peak_memory_stats(device)
+        else:
+            self._microbatch_idx += 1
+
+        self._call_idx = 0
+        if self._window_state == "pending":
+            self._mode = "calibrate"
+            if tokens <= 0:
+                self._window_calls_consistent = False
+            else:
+                self._calibrated_tokens = max(self._calibrated_tokens, tokens)
+        elif 0 < tokens <= self._calibrated_tokens and self._skip_count > 0:
+            self._mode = "active"
         else:
             self._mode = "idle"
         _local.controller = self
@@ -210,8 +281,16 @@ class SelectiveGCController:
             self._mode = "idle"
             if succeeded:
                 if mode == "calibrate":
-                    self._finish_calibration(device)
-                elif mode == "active" and state == "verify_step3":
-                    self._finish_verify(device, allow_refine=True)
-                elif mode == "active" and state == "verify_step4":
-                    self._finish_verify(device, allow_refine=False)
+                    if self._window_calibrated_calls is None:
+                        self._window_calibrated_calls = self._call_idx
+                    elif self._call_idx != self._window_calibrated_calls:
+                        self._window_calls_consistent = False
+                if sync_gradients:
+                    window_state = self._window_state
+                    self._window_step = None
+                    if window_state == "pending":
+                        self._finish_calibration(device)
+                    elif window_state == "verify_step3":
+                        self._finish_verify(device, allow_refine=True)
+                    elif window_state == "verify_step4":
+                        self._finish_verify(device, allow_refine=False)
