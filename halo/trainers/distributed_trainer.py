@@ -648,23 +648,53 @@ class DistributedTrainerMixin(
             return loss
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
-        self._set_window_end(self.accelerator.sync_gradients)
-        input_ids = inputs.get("input_ids") if isinstance(inputs, dict) else None
+        sync_gradients = bool(self.accelerator.sync_gradients)
+        self._set_window_end(sync_gradients)
+        has_vision = isinstance(inputs, dict) and any(
+            inputs.get(key) is not None for key in ("pixel_values", "pixel_values_videos", "image_grid_thw")
+        )
+        input_ids = inputs.get("input_ids") if isinstance(inputs, dict) and not has_vision else None
         step_tokens = int(input_ids.numel()) if isinstance(input_ids, torch.Tensor) else 0
         # Inputs still sit on CPU until super().training_step() calls _prepare_inputs(); read device off the model.
         step_device = next((p.device for p in model.parameters()), torch.device("cpu"))
         try:
-            with self._selective_gc.step(self.state.global_step, step_tokens, step_device):
+            with self._selective_gc.step(
+                self.state.global_step, step_tokens, step_device, sync_gradients=sync_gradients
+            ):
                 loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
-            # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
-            # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
-            logger.error(
-                f"RANK {get_global_rank()}: torch.OutOfMemoryError in training_step — THIS RANK IS THE PRIMARY "
-                f"FAILURE. Peer ranks will report DeepEP/NCCL/cuBLAS launch failures (Xid 43) as collateral of this "
-                f"context tearing down; diagnose this OOM, not those. {e}"
+            can_retry = (
+                self._selective_gc.did_skip_in_step
+                and self._selective_gc.microbatch_idx == 0
+                and (not dist.is_initialized() or dist.get_world_size() == 1)
             )
-            raise
+            if self._selective_gc.did_skip_in_step:
+                self._selective_gc.disable_on_oom()
+            if can_retry:
+                logger.warning(
+                    "Selective gradient checkpointing hit OOM on microbatch 0; disabling it and retrying with full "
+                    "checkpointing."
+                )
+                model.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                try:
+                    loss = super().training_step(model, inputs, num_items_in_batch)
+                except torch.OutOfMemoryError as retry_error:
+                    logger.error(
+                        f"RANK {get_global_rank()}: torch.OutOfMemoryError in training_step — THIS RANK IS THE PRIMARY "
+                        f"FAILURE. Peer ranks will report DeepEP/NCCL/cuBLAS launch failures (Xid 43) as collateral of this "
+                        f"context tearing down; diagnose this OOM, not those. {retry_error}"
+                    )
+                    raise
+            else:
+                # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
+                # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
+                logger.error(
+                    f"RANK {get_global_rank()}: torch.OutOfMemoryError in training_step — THIS RANK IS THE PRIMARY "
+                    f"FAILURE. Peer ranks will report DeepEP/NCCL/cuBLAS launch failures (Xid 43) as collateral of this "
+                    f"context tearing down; diagnose this OOM, not those. {e}"
+                )
+                raise
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()

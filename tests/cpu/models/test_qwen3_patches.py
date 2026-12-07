@@ -1,0 +1,45 @@
+"""Unit tests for dense Qwen3 CUDA forward patches: upstream CPU fallback, idempotency, and Liger preservation."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import pytest
+import torch
+import transformers.models.qwen3.modeling_qwen3 as qwen3_modeling
+
+from halo.models.families import qwen3 as qwen3_patch
+
+
+def test_apply_qwen3_patches_preserves_existing_liger_overrides():
+    def fake_rms_forward(self, x):
+        return x
+
+    def fake_mlp_forward(self, x):
+        return x
+
+    def fake_rope(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+        return q, k
+
+    with (
+        patch.object(qwen3_modeling.Qwen3RMSNorm, "forward", fake_rms_forward),
+        patch.object(qwen3_modeling.Qwen3MLP, "forward", fake_mlp_forward),
+        patch.object(qwen3_modeling, "apply_rotary_pos_emb", fake_rope),
+    ):
+        qwen3_patch.apply_qwen3_patches()
+        assert qwen3_modeling.Qwen3RMSNorm.forward is fake_rms_forward
+        assert qwen3_modeling.Qwen3MLP.forward is fake_mlp_forward
+        assert qwen3_modeling.apply_rotary_pos_emb is fake_rope
+
+
+def test_qwen3_mlp_patch_falls_back_to_upstream_on_cpu():
+    cfg = qwen3_modeling.Qwen3Config(hidden_size=16, intermediate_size=32, num_hidden_layers=1)
+    mlp = qwen3_modeling.Qwen3MLP(cfg)
+    x = torch.randn(2, 4, 16)
+    expected = qwen3_patch._UPSTREAM_MLP_FORWARD(mlp, x)
+    actual = qwen3_patch._mlp_forward(mlp, x)
+    torch.testing.assert_close(actual, expected)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
