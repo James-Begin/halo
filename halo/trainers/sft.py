@@ -158,34 +158,38 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     def _use_fused_sft_head(self, model, inputs, prediction_loss_only: bool | None) -> bool:
         """Whether this micro-batch can score through :func:`fused_sft_head_loss` without materializing logits."""
         if (
-            not fused_sft_head_enabled()
+            model is None
+            or not fused_sft_head_enabled()
             or self.LOSS_READS_LOGITS
-            or self.parallelism_config.tp_size > 1
-            or self.parallelism_config.is_pp_mode
-            or self.aux_loss_enabled
-            or self.label_smoother is not None
-            or self.compute_loss_func is not None
+            or getattr(self.parallelism_config, "tp_size", 1) > 1
+            or getattr(self.parallelism_config, "is_pp_mode", False)
+            or getattr(self, "aux_loss_enabled", False)
+            or getattr(self, "label_smoother", None) is not None
+            or getattr(self, "compute_loss_func", None) is not None
             or getattr(self.args, "loss_type", "nll") != "nll"
             or inputs.get("labels") is None
         ):
             return False
         if not self.model.training and not (
-            self.args.prediction_loss_only
+            getattr(self.args, "prediction_loss_only", False)
             or (
-                self.compute_metrics is None
-                and self.preprocess_logits_for_metrics is None
+                getattr(self, "compute_metrics", None) is None
+                and getattr(self, "preprocess_logits_for_metrics", None) is None
                 and prediction_loss_only is not False
             )
         ):
             return False
         base = base_transformers_model(model)
         key = id(base)
-        if key not in self._fused_sft_head_checked or not getattr(base.forward, "_halo_fused_sft_head", False):
+        checked = getattr(self, "_fused_sft_head_checked", None)
+        if checked is None:
+            checked = self._fused_sft_head_checked = {}
+        if key not in checked or not getattr(base.forward, "_halo_fused_sft_head", False):
             # Re-install if HF Trainer's train()-time Liger pass replaced base.forward after a previous install.
-            if key in self._fused_sft_head_checked and not self._fused_sft_head_checked[key]:
+            if key in checked and not checked[key]:
                 return False
-            self._fused_sft_head_checked[key] = install_fused_sft_head(base)
-        return self._fused_sft_head_checked[key]
+            checked[key] = install_fused_sft_head(base)
+        return checked[key]
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
