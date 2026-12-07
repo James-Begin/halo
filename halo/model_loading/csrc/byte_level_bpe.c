@@ -139,7 +139,13 @@ static int has_fallback_name(const uint8_t* k, size_t n) {
 
 typedef struct { uint8_t* p; size_t n, cap; } Buf;
 static inline void bput(Buf* b, const void* s, size_t n) {
-    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = (uint8_t*)realloc(b->p, b->cap); }
+    if (!n) return;
+    if (b->n + n > b->cap) {
+        b->cap = (b->n + n) * 2 + 64;
+        uint8_t* next = (uint8_t*)realloc(b->p, b->cap);
+        if (!next) abort();
+        b->p = next;
+    }
     memcpy(b->p + b->n, s, n); b->n += n;
 }
 static inline void bchar(Buf* b, uint8_t c) { bput(b, &c, 1); }
@@ -242,10 +248,21 @@ static inline int merge_find(const Tok* t, uint32_t a, uint32_t b, uint64_t* v) 
 }
 
 // ---------------------------------------------------------------- JSON strings
-static inline uint32_t hex4(const char* p) {
+static inline int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static inline int parse_hex4(const char* p, uint32_t* out) {
     uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) { char c = p[i]; v = v * 16 + (c <= '9' ? c - '0' : (c | 32) - 'a' + 10); }
-    return v;
+    for (int i = 0; i < 4; ++i) {
+        int d = hex_digit(p[i]);
+        if (d < 0) return 0;
+        v = (v << 4) | (uint32_t)d;
+    }
+    *out = v;
+    return 1;
 }
 static void put_utf8(Buf* o, uint32_t c) {
     if (c < 0x80) bchar(o, (uint8_t)c);
@@ -268,9 +285,15 @@ static int parse_string(const char** pp, Buf* out) {
             case 'n': bchar(out, '\n'); break; case 't': bchar(out, '\t'); break; case 'r': bchar(out, '\r'); break;
             case 'b': bchar(out, '\b'); break; case 'f': bchar(out, '\f'); break;
             case 'u': {
-                if (!p[0] || !p[1] || !p[2] || !p[3]) return 0;
-                uint32_t c = hex4(p); p += 4;
-                if (c >= 0xD800 && c < 0xDC00 && p[0] == '\\' && p[1] == 'u' && p[2] && p[3] && p[4] && p[5]) { c = 0x10000 + ((c - 0xD800) << 10) + (hex4(p + 2) - 0xDC00); p += 6; }
+                uint32_t c = 0;
+                if (!p[0] || !p[1] || !p[2] || !p[3] || !parse_hex4(p, &c)) return 0;
+                p += 4;
+                if (c >= 0xD800 && c < 0xDC00 && p[0] == '\\' && p[1] == 'u' && p[2] && p[3] && p[4] && p[5]) {
+                    uint32_t lo = 0;
+                    if (!parse_hex4(p + 2, &lo) || lo < 0xDC00 || lo > 0xDFFF) return 0;
+                    c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+                    p += 6;
+                }
                 put_utf8(out, c); break;
             }
             default: bchar(out, (uint8_t)e);
@@ -286,9 +309,9 @@ static int to_raw(const Buf* key, Buf* raw) {
     while (p < e) {
         uint32_t c = *p;
         if (c < 0x80) p += 1;
-        else if (c < 0xE0) { c = (c & 31) << 6 | (p[1] & 63); p += 2; }
-        else if (c < 0xF0) { c = (c & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63); p += 3; }
-        else { c = (c & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63); p += 4; }
+        else if (c < 0xE0) { if (p + 2 > e) return 0; c = (c & 31) << 6 | (p[1] & 63); p += 2; }
+        else if (c < 0xF0) { if (p + 3 > e) return 0; c = (c & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63); p += 3; }
+        else { if (p + 4 > e) return 0; c = (c & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63); p += 4; }
         if (c >= 324 || g_inv[c] < 0) return 0;
         bchar(raw, (uint8_t)g_inv[c]);
     }
@@ -371,6 +394,7 @@ static void load_merges(Tok* t, const char* merges, size_t vocab_count, int thre
     const char* starts[MAX_LOAD_THREADS + 1];
     int n = 1;
     starts[0] = first;
+    if (threads < 1) threads = 1;
     if (threads > MAX_LOAD_THREADS) threads = MAX_LOAD_THREADS;
     if (threads > 1 && (*first == '[' || *first == '"')) {
         size_t len = strlen(first);
@@ -407,13 +431,17 @@ static void load_merges(Tok* t, const char* merges, size_t vocab_count, int thre
     t->n_unresolved += *c[n - 1].next != ']';  // a malformed entry, or an element that is no merge, ends the parse early
     size_t total = 0;
     for (int i = 0; i < n; ++i) total += c[i].n;
-    size_t merge_cap = 16; while (merge_cap < vocab_count * 4) merge_cap <<= 1;
+    size_t need = vocab_count * 4;
+    if (total * 2 > need) need = total * 2;
+    size_t merge_cap = 16; while (merge_cap < need) merge_cap <<= 1;
     t->merges = huge_zalloc(merge_cap * sizeof(MergeSlot)); t->merge_mask = merge_cap - 1;
     t->merge_spans = malloc(total * 16 + 16); t->merge_result = malloc(total * 4 + 4);
     uint32_t rank = 0;
     for (int i = 0; i < n; ++i) {
-        memcpy(t->merge_spans + 2 * rank, c[i].spans, c[i].n * 16);
-        memcpy(t->merge_result + rank, c[i].result, c[i].n * 4);
+        if (c[i].n) {
+            memcpy(t->merge_spans + 2 * rank, c[i].spans, c[i].n * 16);
+            memcpy(t->merge_result + rank, c[i].result, c[i].n * 4);
+        }
         for (size_t e = 0; e < c[i].n; ++e, ++rank) {
             int32_t im = c[i].result[e];
             if (im < 0) { ++t->n_unresolved; continue; }
@@ -447,6 +475,7 @@ static void index_pair_spans(Tok* t) {
     uint32_t* fill = 0;
     for (int pass = 0; pass < 2; ++pass) {
         for (uint32_t id = 0; id <= t->max_id; ++id) {
+            if (!t->vocab.len[id]) continue;
             const uint8_t* k = t->vocab.arena.p + t->vocab.off[id];
             for (uint32_t j = 1; j < t->vocab.len[id]; ++j) {
                 if ((k[j] & 0xC0) == 0x80 || !(cut_byte(k[j]) || cut_byte(k[j - 1]))) continue;
@@ -470,16 +499,23 @@ static void index_pair_spans(Tok* t) {
 void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int split, int nfc,
                const uint8_t* special_data, const int64_t* special_offsets, const int32_t* special_ids,
                int special_count, int threads) {
+    if (!vocab || !merges || *vocab != '{' || *merges != '[' || special_count < 0) return 0;
+    if (special_count > 0 && (!special_data || !special_offsets || !special_ids)) return 0;
     pthread_once(&g_once, init_tables);
     Tok* t = (Tok*)calloc(1, sizeof(Tok));
+    if (!t) return 0;
     pthread_mutex_init(&t->lock, 0);
     t->ignore_merges = ignore_merges;
     t->split = split; t->nfc = nfc;
     Buf key = {0}, raw = {0};
     {
         uint32_t max_id = 0;
-        uint32_t *ids = malloc((special_count + 1) * 4), *offs = malloc((special_count + 1) * 4), *lens = malloc((special_count + 1) * 4);
+        uint32_t *ids = malloc((size_t)(special_count + 1) * 4), *offs = malloc((size_t)(special_count + 1) * 4), *lens = malloc((size_t)(special_count + 1) * 4);
         for (int i = 0; i < special_count; ++i) {
+            if (special_ids[i] < 0 || special_ids[i] > (1 << 26) || special_offsets[i] < 0 || special_offsets[i + 1] < special_offsets[i]) {
+                ++t->n_unresolved;
+                continue;
+            }
             const uint8_t* s = special_data + special_offsets[i];
             size_t n = (size_t)(special_offsets[i + 1] - special_offsets[i]);
             if (!n) continue;
@@ -503,9 +539,14 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
     uint32_t *offs = malloc(cap * 4), *lens = malloc(cap * 4), *ids = malloc(cap * 4);
     uint32_t max_id = 0;
     while (*p == '"') {
-        parse_string(&p, &key);
-        skip_space(&p); ++p; skip_space(&p);
-        long id = strtol(p, (char**)&p, 10);
+        if (!parse_string(&p, &key)) { ++t->n_unresolved; break; }
+        skip_space(&p);
+        if (*p != ':') { ++t->n_unresolved; break; }
+        ++p; skip_space(&p);
+        char* endptr = 0;
+        long id = strtol(p, &endptr, 10);
+        if (endptr == p || id < 0 || id > (1L << 26)) { ++t->n_unresolved; break; }
+        p = endptr;
         if (split == SPLIT_NONE) { raw.n = 0; bput(&raw, key.p, key.n); }
         else if (!to_raw(&key, &raw)) { ++t->n_outside_alphabet; raw.n = 0; bput(&raw, key.p, key.n); }
         if (count == cap) { cap *= 2; offs = realloc(offs, cap * 4); lens = realloc(lens, cap * 4); ids = realloc(ids, cap * 4); }
@@ -515,6 +556,7 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
         bput(&t->vocab.arena, raw.p, raw.n);
         skip_space(&p); if (*p == ',') { ++p; skip_space(&p); }
     }
+    if (*p != '}' || (merges >= vocab && p >= merges)) ++t->n_unresolved;
     table_build(&t->vocab, max_id, ids, count, offs, lens);
     t->n_vocab = (long)count;
     t->max_id = max_id;
@@ -537,7 +579,9 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
     }
     if (split == SPLIT_NONE)  // entries a merge could build across the start of a U+2581 run
         for (uint32_t id = 0; id <= max_id; ++id) {
-            const uint8_t* k = t->vocab.arena.p + t->vocab.off[id]; uint32_t n = t->vocab.len[id];
+            uint32_t n = t->vocab.len[id];
+            if (!n) continue;
+            const uint8_t* k = t->vocab.arena.p + t->vocab.off[id];
             for (uint32_t j = 1; j + 3 <= n; ++j)
                 if (is_lower_block(k + j) && !(j >= 3 && is_lower_block(k + j - 3))) {
                     t->cross_ids = realloc(t->cross_ids, (t->n_cross + 1) * 4); t->cross_at = realloc(t->cross_at, (t->n_cross + 1) * 4);
@@ -556,6 +600,7 @@ void* bpe_load(const char* vocab, const char* merges, int ignore_merges, int spl
 // byte-level alphabet, 4 added tokens, 5 bytes with no vocab entry (no byte fallback token when SentencePiece-style),
 // 6 vocab entries that span the start of a U+2581 run, 7 reasons the SentencePiece-style word split is unsound.
 long bpe_stat(void* h, int which) {
+    if (!h) return -1;
     Tok* t = (Tok*)h;
     switch (which) {
         case 0: return t->n_vocab; case 1: return t->n_merges; case 2: return t->n_unresolved;
@@ -711,6 +756,7 @@ static void encode_piece_uncached(Worker* w, const uint8_t* s, size_t m, size_t 
 }
 
 static inline void encode_piece(Worker* w, const uint8_t* s, size_t m, size_t avail) {
+    if (!m) return;
     if (m > 16) { encode_piece_uncached(w, s, m, avail); return; }
     uint64_t k0, k1 = 0;
     if (m <= 8) k0 = pack8(s, m, avail);
@@ -1077,7 +1123,9 @@ static void encode_spm(Worker* w, const uint8_t* p, size_t n) {
 
 // A segment between added tokens: normalized first when the tokenizer has NFC and the text may not be NFC already.
 static void encode_text(Worker* w, const uint8_t* s, size_t len) {
+    if (!len) return;
     s = normalize(w, s, &len);
+    if (!len) return;
     if (w->t->split == SPLIT_NONE) encode_spm(w, s, len);
     else encode_segment(w, s, len);
 }
@@ -1086,10 +1134,11 @@ static void encode_text(Worker* w, const uint8_t* s, size_t len) {
 // text[0, len), in rank order, and the offset of the array's ']' after them; returns their count. BPE only tries to merge
 // two tokens that sit side by side in a piece, so these are the only merges an encode of that text can use.
 int64_t bpe_merges_within(void* h, const uint8_t* text, int64_t len, int64_t* spans, int64_t* close) {
+    if (!h || len < 0 || !spans || !close || (len > 0 && !text)) return -1;
     Tok* t = (Tok*)h;
     Worker w = {.t = t};  // normalize needs only the code point and output buffers, not the 6 MB word cache
     size_t m = (size_t)len;
-    const uint8_t* s = normalize(&w, text, &m);
+    const uint8_t* s = m ? normalize(&w, text, &m) : text;
     uint8_t* seen = calloc(t->max_id + 1, 1);
     for (size_t i = 0; i < m; ++i)
         for (size_t l = 1; l <= (size_t)t->max_len && i + l <= m; ++l) {
@@ -1098,7 +1147,7 @@ int64_t bpe_merges_within(void* h, const uint8_t* text, int64_t len, int64_t* sp
         }
     if (t->split == SPLIT_NONE)  // entries built from byte fallback tokens are no substring of any text
         for (uint32_t id = 0; id <= t->max_id; ++id)
-            seen[id] |= has_fallback_name(t->vocab.arena.p + t->vocab.off[id], t->vocab.len[id]);
+            if (t->vocab.len[id]) seen[id] |= has_fallback_name(t->vocab.arena.p + t->vocab.off[id], t->vocab.len[id]);
     int64_t n = 0;
     for (long r = 0; r < t->n_merges; ++r)
         if (t->merge_result[r] >= 0 && seen[t->merge_result[r]]) {
@@ -1127,6 +1176,7 @@ static inline int32_t special_at(const Tok* t, const uint8_t* s, size_t len, siz
 }
 
 static void encode_doc(Worker* w, const uint8_t* s, size_t len) {
+    if (!len) return;
     const Tok* t = w->t;
     size_t pos = 0, l;
     if (t->sp_distinct > 0 && t->sp_distinct <= 2) {  // memchr to each first byte an added token can start with
@@ -1190,12 +1240,19 @@ static void* run_worker(void* arg) {
 
 // Encodes documents data[offs[d], offs[d + 1]) on `threads` threads; one call at a time per tokenizer.
 void* bpe_encode(void* h, const uint8_t* data, const int64_t* offs, int64_t n_docs, int threads) {
+    if (!h || n_docs < 0 || (n_docs > 0 && !offs)) return 0;
+    for (int64_t d = 0; d < n_docs; ++d) {
+        if (offs[d] < 0 || offs[d + 1] < offs[d]) return 0;
+        if (offs[d + 1] > offs[d] && !data) return 0;
+    }
     Tok* t = (Tok*)h;
     Job* j = (Job*)calloc(1, sizeof(Job));
+    if (!j) return 0;
     j->t = t; j->data = data; j->offs = offs; j->n_docs = n_docs;
-    j->counts = (int64_t*)calloc(n_docs + 1, 8);
+    j->counts = (int64_t*)calloc((size_t)(n_docs + 1), sizeof(int64_t));
     j->n_chunks = (n_docs + CHUNK - 1) / CHUNK;
-    j->chunks = (I32*)calloc(j->n_chunks + 1, sizeof(I32));
+    j->chunks = (I32*)calloc((size_t)(j->n_chunks + 1), sizeof(I32));
+    if (!j->counts || !j->chunks) { free(j->counts); free(j->chunks); free(j); return 0; }
     if (threads > 256) threads = 256;
     if (threads > j->n_chunks) threads = (int)j->n_chunks;
     if (threads < 1) threads = 1;
@@ -1211,6 +1268,7 @@ void* bpe_encode(void* h, const uint8_t* data, const int64_t* offs, int64_t n_do
 }
 
 int64_t bpe_result_total(void* r) {
+    if (!r) return -1;
     Job* j = (Job*)r; int64_t s = 0;
     for (int64_t c = 0; c < j->n_chunks; ++c) s += (int64_t)j->chunks[c].n;
     return s;
@@ -1224,19 +1282,21 @@ static void* copy_chunks(void* arg) {
     for (;;) {
         int64_t k = __atomic_fetch_add(&c->next, 1, __ATOMIC_RELAXED);
         if (k >= c->j->n_chunks) return 0;
-        memcpy(c->ids + c->starts[k], c->j->chunks[k].p, c->j->chunks[k].n * 4);
+        if (c->j->chunks[k].n) memcpy(c->ids + c->starts[k], c->j->chunks[k].p, c->j->chunks[k].n * 4);
     }
 }
 
 // Ids back to back, and n_docs + 1 offsets into them, copied on up to `threads` threads.
 void bpe_result_copy(void* r, int32_t* ids, int64_t* offsets, int threads) {
+    if (!r || !offsets) return;
     Job* j = (Job*)r;
     offsets[0] = 0;
     for (int64_t d = 0; d < j->n_docs; ++d) offsets[d + 1] = offsets[d] + j->counts[d];
-    Copy c = {j, ids, (int64_t*)malloc((j->n_chunks + 1) * 8), 0};
+    Copy c = {j, ids, (int64_t*)malloc((size_t)(j->n_chunks + 1) * sizeof(int64_t)), 0};
     for (int64_t k = 0, s = 0; k < j->n_chunks; ++k) { c.starts[k] = s; s += (int64_t)j->chunks[k].n; }
     if (threads > COPY_THREADS) threads = COPY_THREADS;
     if (threads > j->n_chunks) threads = (int)j->n_chunks;
+    if (threads < 1) threads = 1;
     pthread_t tid[COPY_THREADS];
     for (int i = 1; i < threads; ++i) pthread_create(&tid[i], 0, copy_chunks, &c);
     copy_chunks(&c);
@@ -1245,12 +1305,14 @@ void bpe_result_copy(void* r, int32_t* ids, int64_t* offsets, int threads) {
 }
 
 void bpe_result_free(void* r) {
+    if (!r) return;
     Job* j = (Job*)r;
     for (int64_t c = 0; c < j->n_chunks; ++c) free(j->chunks[c].p);
     free(j->chunks); free(j->counts); free(j);
 }
 
 void bpe_free(void* h) {
+    if (!h) return;
     Tok* t = (Tok*)h;
     for (int i = 0; i < 256; ++i) if (t->workers[i]) worker_free((Worker*)t->workers[i]);
     huge_free(t->pieces, PIECE_TABLE);

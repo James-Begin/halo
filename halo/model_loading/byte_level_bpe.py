@@ -36,6 +36,7 @@ _UNICODE_GENERATOR = Path(__file__).with_name("csrc") / "generate_unicode_classe
 _MODEL_KEY = re.compile(rb'"model"\s*:\s*\{')
 _VOCAB_KEY = re.compile(rb'"vocab"\s*:\s*\{')
 _MERGES_KEY = re.compile(rb'"merges"\s*:\s*\[')
+_INT32_MAX = (1 << 31) - 1
 _SENTENCEPIECE = 3  # SPLIT_NONE in the C source
 # The pre-tokenizer of each split the encoder implements, without ByteLevel's trim_offsets (it moves offsets, never
 # IDs) -> the split's mode in the C source.
@@ -112,8 +113,15 @@ def _without_trim_offsets(value: object) -> object:
 
 def _added_tokens(header: dict) -> list[tuple[bytes, int]] | None:
     tokens = header.get("added_tokens") or []
+    if not isinstance(tokens, list):
+        return None
     if not all(
-        isinstance(t, dict) and isinstance(t.get("content"), str) and isinstance(t.get("id"), int) for t in tokens
+        isinstance(t, dict)
+        and isinstance(t.get("content"), str)
+        and isinstance(t.get("id"), int)
+        and not isinstance(t.get("id"), bool)
+        and 0 <= t["id"] <= _INT32_MAX
+        for t in tokens
     ):
         return None
     if any(t.get(flag) for t in tokens for flag in _ADDED_TOKEN_FLAGS):
@@ -126,13 +134,16 @@ class ByteLevelBPE:
 
     def __init__(self, library: ctypes.CDLL, handle: int, vocab_size: int, merges_at: int) -> None:
         self._library = library
-        self._handle = handle
+        self._handle: int | None = handle
         self.vocab_size = vocab_size
         self._merges_at = merges_at
         self._threads = available_cpu_count()
 
     def __del__(self) -> None:
-        self._library.bpe_free(self._handle)
+        handle = getattr(self, "_handle", None)
+        if handle:
+            self._handle = None
+            self._library.bpe_free(handle)
 
     def encode(self, text: str) -> np.ndarray:
         data = np.frombuffer(text.encode(), dtype=np.uint8)
@@ -149,36 +160,54 @@ class ByteLevelBPE:
             if ak.any(ak.is_none(texts)):
                 raise TypeError(f"ByteLevelBPE.encode_batch takes non-null strings, not {texts.type}.")
             layout = layout.content[: len(layout)]
-        if not isinstance(layout, ak.contents.ListOffsetArray) or layout.parameter("__array__") != "string":
+        if (
+            not isinstance(layout, ak.contents.ListOffsetArray)
+            or layout.parameter("__array__") != "string"
+            or not isinstance(layout.content, ak.contents.NumpyArray)
+        ):
             raise TypeError(f"ByteLevelBPE.encode_batch takes non-null strings, not {texts.type}.")
-        offsets = np.asarray(layout.offsets.data, dtype=np.int64)
+        offsets = np.ascontiguousarray(layout.offsets.data, dtype=np.int64)
+        data = np.ascontiguousarray(layout.content.data, dtype=np.uint8)
+        if len(offsets) < 1 or int(offsets[0]) < 0 or int(offsets[-1]) > len(data):
+            raise ValueError("Invalid string offsets for ByteLevelBPE.encode_batch.")
+        if len(offsets) > 1 and not bool(np.all(offsets[1:] >= offsets[:-1])):
+            raise ValueError("Non-monotonic string offsets for ByteLevelBPE.encode_batch.")
         if parallel is False:
             threads = 1
         elif isinstance(parallel, int) and not isinstance(parallel, bool):
             threads = max(1, min(parallel, self._threads))
         else:
             threads = self._threads
-        tokens, counts = self._encode(np.asarray(layout.content.data), offsets, threads)
+        tokens, counts = self._encode(data, offsets, threads)
         return ak.Array(ak.contents.ListOffsetArray(ak.index.Index64(counts), ak.contents.NumpyArray(tokens)))
 
     def reference_payload(self, payload: bytes, texts: list[str]) -> bytes:
         """The loaded ``payload`` keeping only the merges an encode of ``texts`` can use: Hugging Face Tokenizers builds
         it in a fraction of the time, and its IDs for ``texts``, vocabulary and added tokens stay the same."""
-        text = np.frombuffer("\n".join(texts).encode() or b"\0", dtype=np.uint8)
+        text = np.ascontiguousarray(np.frombuffer("\n".join(texts).encode() or b"\0", dtype=np.uint8))
         spans = np.empty((max(self._library.bpe_stat(self._handle, 1), 1), 2), dtype=np.int64)
         close = ctypes.c_int64()
         count = self._library.bpe_merges_within(
             self._handle, text.ctypes.data, len(text), spans.ctypes.data, ctypes.byref(close)
         )
         start = self._merges_at
+        if count < 0 or close.value <= 0 or start + close.value > len(payload):
+            return payload
         kept = b",".join(payload[start + begin : start + end] for begin, end in spans[:count].tolist())
         return payload[: start + 1] + kept + payload[start + close.value :]
 
     def _encode(self, data: np.ndarray, offsets: np.ndarray, threads: int) -> tuple[np.ndarray, np.ndarray]:
         count = len(offsets) - 1
+        if count == 0:
+            return np.empty(0, dtype=np.uint32), np.zeros(1, dtype=np.int64)
         result = self._library.bpe_encode(self._handle, data.ctypes.data, offsets.ctypes.data, count, threads)
+        if not result:
+            raise RuntimeError("bpe_encode failed (invalid offsets or allocation failure).")
         try:
-            tokens = np.empty(self._library.bpe_result_total(result), dtype=np.uint32)
+            total = self._library.bpe_result_total(result)
+            if total < 0:
+                raise RuntimeError("bpe_result_total returned a negative token count.")
+            tokens = np.empty(total, dtype=np.uint32)
             counts = np.empty(count + 1, dtype=np.int64)
             self._library.bpe_result_copy(result, tokens.ctypes.data, counts.ctypes.data, threads)
         finally:
@@ -190,8 +219,10 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
     """The tokenizer.json ``payload`` as a ``ByteLevelBPE``, or ``None`` when the encoder is off or does not cover the
     file (another split regex or normalizer, merges or added tokens it cannot reproduce)."""
     library = _library.load() if _library is not None else None
+    if library is None or b"\x00" in payload:
+        return None
     model = _MODEL_KEY.search(payload)
-    if library is None or model is None:
+    if model is None:
         return None
     vocab = _VOCAB_KEY.search(payload, model.end())
     merges = _MERGES_KEY.search(payload, vocab.end()) if vocab else None
@@ -219,10 +250,13 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
         or head.keys() - {*model_head, *_EMPTY_AFFIXES, *free_keys, "ignore_merges"}
     ):
         return None
-    special_data = np.frombuffer(b"".join(content for content, _ in added) or b"\0", dtype=np.uint8)
-    special_offsets = np.cumsum([0, *(len(content) for content, _ in added)], dtype=np.int64)
-    special_ids = np.array([token_id for _, token_id in added], dtype=np.int32)
-    base = ctypes.cast(ctypes.c_char_p(payload), ctypes.c_void_p).value
+    special_data = np.ascontiguousarray(np.frombuffer(b"".join(content for content, _ in added) or b"\0", dtype=np.uint8))
+    special_offsets = np.ascontiguousarray(np.cumsum([0, *(len(content) for content, _ in added)], dtype=np.int64))
+    special_ids = np.ascontiguousarray(np.array([token_id for _, token_id in added], dtype=np.int32))
+    payload_buf = ctypes.c_char_p(payload)
+    base = ctypes.cast(payload_buf, ctypes.c_void_p).value
+    if not base:
+        return None
     handle = library.bpe_load(
         base + vocab.end() - 1,
         base + merges.end() - 1,
@@ -235,10 +269,16 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
         len(added),
         available_cpu_count(),
     )
-    vocab_entries = library.bpe_stat(handle, 0)
-    tokenizer = ByteLevelBPE(
-        library, handle, max(vocab_entries, int(special_ids.max(initial=-1)) + 1), merges.end() - 1
-    )
+    if not handle:
+        return None
+    try:
+        vocab_entries = library.bpe_stat(handle, 0)
+        tokenizer = ByteLevelBPE(
+            library, handle, max(vocab_entries, int(special_ids.max(initial=-1)) + 1), merges.end() - 1
+        )
+    except Exception:
+        library.bpe_free(handle)
+        raise
     # Merges outside the vocabulary, non-byte-level entries, unmapped bytes and a word split that a SentencePiece entry
     # could cross unseen would all need Gigatoken's rules.
     if any(library.bpe_stat(handle, stat) for stat in (2, 3, 5, 7)):

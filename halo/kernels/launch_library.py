@@ -3,6 +3,7 @@ temporary directory so no launch reuses another's library, and the library loads
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import logging
 import shutil
@@ -38,6 +39,7 @@ class LaunchLibrary:
         self._lock = threading.Lock()
         self._library: ctypes.CDLL | None = None
         self._process: subprocess.Popen | None = None
+        self._path: Path | None = None
         compiler = shutil.which("gcc") or shutil.which("cc")
         if compiler is None:
             logger.warning(f"No C compiler on PATH: {source.name} is not built, and its owner keeps its Python path.")
@@ -51,6 +53,26 @@ class LaunchLibrary:
             gcc = [compiler, *_FLAGS, "-I", str(self._path.parent), "-o", str(self._path), str(source), "-lpthread"]
             command = [sys.executable, "-c", _GENERATE_AND_COMPILE, str(script), str(include), *gcc]
         self._process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        atexit.register(self._cleanup)
+
+    def _cleanup(self) -> None:
+        with self._lock:
+            proc = self._process
+            path = self._path
+            if proc is not None:
+                self._process = None
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+                    proc.wait()
+                finally:
+                    if proc.stderr is not None:
+                        proc.stderr.close()
+            if path is not None and path.parent.exists():
+                shutil.rmtree(path.parent, ignore_errors=True)
 
     def load(self) -> ctypes.CDLL | None:
         with self._lock:
@@ -63,8 +85,9 @@ class LaunchLibrary:
                         )
                     library = ctypes.CDLL(str(self._path))
                 finally:
-                    shutil.rmtree(self._path.parent, ignore_errors=True)
-                self._process = None
+                    if self._path is not None:
+                        shutil.rmtree(self._path.parent, ignore_errors=True)
+                    self._process = None
                 for name, (restype, argtypes) in self._signatures.items():
                     function = getattr(library, name)
                     function.restype = restype

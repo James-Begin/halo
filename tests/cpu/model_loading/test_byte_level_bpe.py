@@ -335,5 +335,23 @@ def test_unicode_table_generator_runs_standalone(tmp_path):
     assert "#define UNICODE_COMPOSITIONS_COUNT " in text
 
 
+def test_bpe_guards_reject_embedded_nul_negative_special_id_and_empty_batch(compiled):
+    reference = _train(False, bpe.QWEN_SPLIT)
+    payload = reference.to_str().encode()
+    assert bpe.load_byte_level_bpe(payload + b"\x00") is None
+
+    def _negative_special(document):
+        document["added_tokens"] = [
+            {"id": -1, "content": "<bad>", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False}
+        ]
+
+    assert bpe.load_byte_level_bpe(_variant(_negative_special)) is None
+
+    tokenizer = bpe.load_byte_level_bpe(payload)
+    assert tokenizer is not None
+    assert tokenizer.encode_batch([], parallel=2).to_list() == []
+    assert tokenizer.encode_batch(["", ""], parallel=2).to_list() == [[], []]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -68,6 +68,26 @@ def test_bfd_rejects_nonpositive_sequence_length():
     documents = pa.table({"input_ids": pa.array([[1]], type=pa.list_(pa.int32()))})
     with pytest.raises(ValueError, match="positive sequence length"):
         pack_bfd_documents(documents, 0)
+    with pytest.raises(ValueError, match="positive sequence length"):
+        pack_bfd_documents(documents, (1 << 31))
+
+
+def test_bfd_guards_reject_nulls_and_out_of_range_eos_and_handle_empty(implementation):
+    empty = pa.table({"input_ids": pa.array([], type=pa.list_(pa.int32()))})
+    packed = pack_bfd_documents(empty, 8, eos_token_id=2)
+    assert packed.num_rows == 0
+
+    with_null_row = pa.table({"input_ids": pa.array([[1, 2], None], type=pa.list_(pa.int32()))})
+    with pytest.raises(ValueError, match="non-null"):
+        pack_bfd_documents(with_null_row, 8)
+
+    with_null_val = pa.table({"input_ids": pa.array([[1, None]], type=pa.list_(pa.int32()))})
+    with pytest.raises(ValueError, match="non-null"):
+        pack_bfd_documents(with_null_val, 8)
+
+    valid = pa.table({"input_ids": pa.array([[1, 2]], type=pa.list_(pa.int32()))})
+    with pytest.raises(ValueError, match="eos_token_id"):
+        pack_bfd_documents(valid, 8, eos_token_id=(1 << 31))
 
 
 if __name__ == "__main__":
