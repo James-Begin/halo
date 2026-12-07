@@ -1,6 +1,6 @@
-"""Fused GLU combines for MoE expert compute: one row-strided Triton kernel pair serves SiLU, tanh-GELU and the clamped
-SwiGLU family. :meth:`GluCombine.packed` reads a fused ``[gate | up]`` projection in place and returns its gradient as
-one buffer, so the expert path copies on neither side of the activation."""
+"""Fused GLU combines for MoE expert and dense MLP compute: one row-strided Triton kernel pair serves SiLU, tanh-GELU
+and the clamped SwiGLU family, and a coalesced 4-lane Philox-7r backward kernel fuses GLU derivatives with LoRA
+dropout-masked gradient accumulation and in-place activation recomputation."""
 
 from __future__ import annotations
 
@@ -23,6 +23,11 @@ _FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
 _SILU = 0
 _GELU_TANH = 1
 _CLAMPED_SILU = 2  # alpha-scaled SiLU with the clamps of the GptOss/DeepSeek-V4/Step-3.7 family
+
+# Shared block size for coalesced 4-lane Philox-7r dropout kernels so forward and backward map identical RNG lanes.
+PHILOX4X_BLOCK = 1024
+PHILOX4X_NUM_WARPS = 8
+MAX_PHILOX4X_ELEMENTS = 8_000_000_000
 
 # torch's tanh-GELU, 0.5*x*(1 + tanh(sqrt(2/pi)*(x + k*x^3))); ``tl.constexpr`` because a ``@triton.jit``
 # body reads only constexpr module globals.
@@ -205,6 +210,184 @@ def _glu_bwd_kernel(
         tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
 
 
+@triton.jit
+def _glu_bwd_fused_lane(
+    gate_ptr,
+    up_ptr,
+    dact_base_ptr,
+    dact_lora_ptr,
+    dgate_ptr,
+    dup_ptr,
+    offs,
+    n_elements,
+    r,
+    p,
+    inv_keep,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    HAS_DROPOUT: tl.constexpr,
+    RECOMPUTE_ACT_INPLACE: tl.constexpr,
+):
+    mask = offs < n_elements
+    gate = tl.load(gate_ptr + offs, mask=mask).to(tl.float32)
+    up = tl.load(up_ptr + offs, mask=mask).to(tl.float32)
+    db = tl.load(dact_base_ptr + offs, mask=mask).to(tl.float32)
+    if HAS_DROPOUT:
+        dl = tl.load(dact_lora_ptr + offs, mask=mask).to(tl.float32)
+        keep = r >= p
+        dout = db + tl.where(keep, dl * inv_keep, 0.0)
+    else:
+        dout = db
+    if ACTIVATION == 0:
+        sigmoid = tl.sigmoid(gate)
+        activated = gate * sigmoid
+        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+        dup = dout * activated
+        if RECOMPUTE_ACT_INPLACE:
+            act = activated * up
+    elif ACTIVATION == 1:
+        activated, tanh_inner = _gelu_tanh_terms(gate)
+        inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+        activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+        dgate = dout * up * activation_grad
+        dup = dout * activated
+        if RECOMPUTE_ACT_INPLACE:
+            act = activated * up
+    else:
+        activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        dglu = s + gate_a * alpha * s * (1.0 - s)
+        up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+        gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+        dgate = dout * up_g * dglu * gate_in
+        dup = dout * activated * up_in
+        if RECOMPUTE_ACT_INPLACE:
+            act = activated * up_g
+    tl.store(dgate_ptr + offs, dgate, mask=mask)
+    tl.store(dup_ptr + offs, dup, mask=mask)
+    if RECOMPUTE_ACT_INPLACE:
+        if HAS_DROPOUT:
+            act_q = act.to(dact_base_ptr.dtype.element_ty).to(tl.float32)
+            act = tl.where(keep, act_q * inv_keep, 0.0)
+        tl.store(dact_base_ptr + offs, act, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_elements", "seed"])
+def _glu_bwd_fused_lora_drop_kernel(
+    gate_ptr,
+    up_ptr,
+    dact_base_ptr,
+    dact_lora_ptr,
+    dgate_ptr,
+    dup_ptr,
+    n_elements,
+    p,
+    inv_keep,
+    seed,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    HAS_DROPOUT: tl.constexpr,
+    RECOMPUTE_ACT_INPLACE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    tid = tl.arange(0, BLOCK)
+    if HAS_DROPOUT:
+        q_idx = (pid * BLOCK + tid).to(tl.int32)
+        r0, r1, r2, r3 = tl.rand4x(seed, q_idx, n_rounds=7)
+    else:
+        r0 = 0.0
+        r1 = 0.0
+        r2 = 0.0
+        r3 = 0.0
+    base = pid * (4 * BLOCK) + tid
+    _glu_bwd_fused_lane(
+        gate_ptr,
+        up_ptr,
+        dact_base_ptr,
+        dact_lora_ptr,
+        dgate_ptr,
+        dup_ptr,
+        base,
+        n_elements,
+        r0,
+        p,
+        inv_keep,
+        alpha,
+        limit,
+        ACTIVATION,
+        CLAMP_ACTIVATED,
+        UP_PLUS_ONE,
+        HAS_DROPOUT,
+        RECOMPUTE_ACT_INPLACE,
+    )
+    _glu_bwd_fused_lane(
+        gate_ptr,
+        up_ptr,
+        dact_base_ptr,
+        dact_lora_ptr,
+        dgate_ptr,
+        dup_ptr,
+        base + BLOCK,
+        n_elements,
+        r1,
+        p,
+        inv_keep,
+        alpha,
+        limit,
+        ACTIVATION,
+        CLAMP_ACTIVATED,
+        UP_PLUS_ONE,
+        HAS_DROPOUT,
+        RECOMPUTE_ACT_INPLACE,
+    )
+    _glu_bwd_fused_lane(
+        gate_ptr,
+        up_ptr,
+        dact_base_ptr,
+        dact_lora_ptr,
+        dgate_ptr,
+        dup_ptr,
+        base + 2 * BLOCK,
+        n_elements,
+        r2,
+        p,
+        inv_keep,
+        alpha,
+        limit,
+        ACTIVATION,
+        CLAMP_ACTIVATED,
+        UP_PLUS_ONE,
+        HAS_DROPOUT,
+        RECOMPUTE_ACT_INPLACE,
+    )
+    _glu_bwd_fused_lane(
+        gate_ptr,
+        up_ptr,
+        dact_base_ptr,
+        dact_lora_ptr,
+        dgate_ptr,
+        dup_ptr,
+        base + 3 * BLOCK,
+        n_elements,
+        r3,
+        p,
+        inv_keep,
+        alpha,
+        limit,
+        ACTIVATION,
+        CLAMP_ACTIVATED,
+        UP_PLUS_ONE,
+        HAS_DROPOUT,
+        RECOMPUTE_ACT_INPLACE,
+    )
+
+
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
     if t.stride(-1) != 1:
         t = t.contiguous()
@@ -238,11 +421,12 @@ def _glu_backward(
     combine: GluCombine,
 ) -> None:
     n_rows, width = gate.shape
+    dout = grad_out.contiguous().view(n_rows, width)
     grid, tile = _glu_launch(n_rows, width)
     _glu_bwd_kernel[grid](
         gate,
         up,
-        grad_out.contiguous().view(n_rows, width),
+        dout,
         dgate,
         dup,
         n_rows,
@@ -253,6 +437,57 @@ def _glu_backward(
         dup.stride(0),
         **_kernel_args(combine),
         **tile,
+    )
+
+
+def _glu_backward_fused_lora_drop(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    dact_base: torch.Tensor,
+    dact_lora: torch.Tensor | None,
+    dgate: torch.Tensor,
+    dup: torch.Tensor,
+    combine: GluCombine,
+    *,
+    recompute_act_inplace: bool = False,
+    dropout_p: float = 0.0,
+    dropout_seed: int = 0,
+) -> None:
+    """Single-pass coalesced 4-lane GLU backward over contiguous tensors: optionally fuses Philox4x-7r dropout-masked
+    ``dact_lora`` accumulation and overwrites ``dact_base`` in place with the recomputed (and dropped) activation."""
+    n = gate.numel()
+    if n == 0:
+        return
+    if not (
+        gate.is_contiguous()
+        and up.is_contiguous()
+        and dact_base.is_contiguous()
+        and dgate.is_contiguous()
+        and dup.is_contiguous()
+    ):
+        raise ValueError("_glu_backward_fused_lora_drop requires contiguous tensors")
+    has_dropout = dropout_p > 0.0
+    if has_dropout and (dact_lora is None or not dact_lora.is_contiguous()):
+        raise ValueError("_glu_backward_fused_lora_drop requires contiguous dact_lora when dropout_p > 0")
+    inv_keep = 1.0 / (1.0 - dropout_p) if has_dropout else 1.0
+    lora_ptr = dact_lora if has_dropout else dact_base
+    grid = (triton.cdiv(n, 4 * PHILOX4X_BLOCK),)
+    _glu_bwd_fused_lora_drop_kernel[grid](
+        gate,
+        up,
+        dact_base,
+        lora_ptr,
+        dgate,
+        dup,
+        n,
+        float(dropout_p),
+        inv_keep,
+        dropout_seed,
+        **_kernel_args(combine),
+        HAS_DROPOUT=has_dropout,
+        RECOMPUTE_ACT_INPLACE=recompute_act_inplace,
+        BLOCK=PHILOX4X_BLOCK,
+        num_warps=PHILOX4X_NUM_WARPS,
     )
 
 

@@ -132,15 +132,37 @@ def _run_centered_rms_norm_bwd(
     block_n, num_warps = _norm_block_and_warps(n_cols)
     if not need_dw:
         _centered_rms_norm_bwd_dx_kernel[(n_rows,)](
-            x2d, weight, dy2d, rstd, dx2d, n_rows, n_cols, x2d.stride(0), dy2d.stride(0), dx2d.stride(0),
-            BLOCK_N=block_n, num_warps=num_warps,
+            x2d,
+            weight,
+            dy2d,
+            rstd,
+            dx2d,
+            n_rows,
+            n_cols,
+            x2d.stride(0),
+            dy2d.stride(0),
+            dx2d.stride(0),
+            BLOCK_N=block_n,
+            num_warps=num_warps,
         )
         return dx2d, None
     n_groups = min(n_rows, _DW_MAX_GROUPS)
     partial_dw = torch.empty((n_groups, n_cols), device=x2d.device, dtype=torch.float32)
     _centered_rms_norm_bwd_dx_dw_kernel[(n_groups,)](
-        x2d, weight, dy2d, rstd, dx2d, partial_dw, n_rows, n_cols, n_groups,
-        x2d.stride(0), dy2d.stride(0), dx2d.stride(0), BLOCK_N=block_n, num_warps=num_warps,
+        x2d,
+        weight,
+        dy2d,
+        rstd,
+        dx2d,
+        partial_dw,
+        n_rows,
+        n_cols,
+        n_groups,
+        x2d.stride(0),
+        dy2d.stride(0),
+        dx2d.stride(0),
+        BLOCK_N=block_n,
+        num_warps=num_warps,
     )
     return dx2d, partial_dw.sum(dim=0).to(weight.dtype)
 
@@ -155,8 +177,20 @@ class _CenteredRMSNorm(torch.autograd.Function):
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         block_n, num_warps = _norm_block_and_warps(n_cols)
         _centered_rms_norm_fwd_kernel[(n_rows,)](
-            x2d, x2d, weight, out, rstd, n_rows, n_cols, x2d.stride(0), x2d.stride(0), out.stride(0), eps,
-            HAS_RESIDUAL=False, BLOCK_N=block_n, num_warps=num_warps,
+            x2d,
+            x2d,
+            weight,
+            out,
+            rstd,
+            n_rows,
+            n_cols,
+            x2d.stride(0),
+            x2d.stride(0),
+            out.stride(0),
+            eps,
+            HAS_RESIDUAL=False,
+            BLOCK_N=block_n,
+            num_warps=num_warps,
         )
         ctx.save_for_backward(x2d, weight, rstd)
         ctx.shape = shape
@@ -179,8 +213,20 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         block_n, num_warps = _norm_block_and_warps(n_cols)
         _centered_rms_norm_fwd_kernel[(n_rows,)](
-            x2d, res2d, weight, out, rstd, n_rows, n_cols, x2d.stride(0), res2d.stride(0), out.stride(0), eps,
-            HAS_RESIDUAL=True, BLOCK_N=block_n, num_warps=num_warps,
+            x2d,
+            res2d,
+            weight,
+            out,
+            rstd,
+            n_rows,
+            n_cols,
+            x2d.stride(0),
+            res2d.stride(0),
+            out.stride(0),
+            eps,
+            HAS_RESIDUAL=True,
+            BLOCK_N=block_n,
+            num_warps=num_warps,
         )
         ctx.save_for_backward(x2d, weight, rstd)
         ctx.shape = shape

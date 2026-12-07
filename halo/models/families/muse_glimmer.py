@@ -13,8 +13,13 @@ from liger_kernel.ops.rope import LigerRopeFunction
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.fused_lora import fused_glu_down_proj
 from halo.kernels.fused_muse_glimmer import centered_rms_norm, centered_rms_norm_residual_add, gated_sigmoid_mul
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import (
+    patch_layer_forward,
+    run_attn_block_with_selective_gc,
+    run_mlp_with_selective_gc,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)
@@ -35,14 +40,20 @@ def _centered_rms_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
     return centered_rms_norm(x, self.weight, self.eps)
 
 
-def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
+def _mlp_forward_impl(self, x: torch.Tensor) -> torch.Tensor:
     glu = getattr(self, _GLU_MUL_ATTR, None)
     if glu is None:
         glu = resolve_fused_glu_mul(getattr(self, "act_fn", None))
         setattr(self, _GLU_MUL_ATTR, glu or False)
     if glu:
+        if x.is_cuda:
+            return fused_glu_down_proj(glu, self.gate_proj(x), self.up_proj(x), self.down_proj)
         return self.down_proj(glu(self.gate_proj(x), self.up_proj(x)))
     return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+
+def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
+    return run_mlp_with_selective_gc(self, x, _mlp_forward_impl)
 
 
 def _apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
@@ -63,11 +74,12 @@ def _attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    # Run QK norm on contiguous [B, S, H, D] before transposing; fold qk_scale_factor into attention scaling
+    # Run QK norm on contiguous [B, S, H, D] before transposing and fold qk_scale_factor into attention scaling
     # (RoPE is linear and attention scores are linear in Q).
     query_states = self.qk_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
     key_states = self.qk_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
     value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    gate_states = self.gate_proj(hidden_states)
 
     if position_embeddings is not None:
         cos, sin = position_embeddings
@@ -92,7 +104,7 @@ def _attention_forward(
     )
 
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-    attn_output = gated_sigmoid_mul(attn_output, self.gate_proj(hidden_states))
+    attn_output = gated_sigmoid_mul(attn_output, gate_states)
     attn_output = self.o_proj(attn_output)
     return attn_output, attn_weights
 
@@ -107,19 +119,21 @@ def _decoder_layer_forward(
     cache=None,
     **kwargs,
 ) -> torch.Tensor:
-    residual = hidden_states
-    hidden_states = self.input_layernorm(hidden_states)
-    hidden_states, _ = self.self_attn(
-        hidden_states=hidden_states,
-        position_embeddings=position_embeddings,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-        cache=cache,
-        **kwargs,
-    )
-    hidden_states = centered_rms_norm_residual_add(
-        hidden_states, residual, self.post_attention_layernorm.weight, self.post_attention_layernorm.eps
-    )
+    def _attn_block(inp: torch.Tensor) -> torch.Tensor:
+        normed = self.input_layernorm(inp)
+        attn_out, _ = self.self_attn(
+            hidden_states=normed,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+        return centered_rms_norm_residual_add(
+            attn_out, inp, self.post_attention_layernorm.weight, self.post_attention_layernorm.eps
+        )
+
+    hidden_states = run_attn_block_with_selective_gc(self, hidden_states, _attn_block)
     residual = hidden_states
     hidden_states = self.pre_feedforward_layernorm(hidden_states)
     hidden_states = self.mlp(hidden_states)
@@ -147,4 +161,5 @@ def apply_muse_glimmer_patches() -> None:
     patch_layer_forward(muse_glimmer_modeling.MuseGlimmerTextMLP, _mlp_forward)
     muse_glimmer_modeling.apply_rotary_pos_emb = _apply_rotary_pos_emb
     patch_layer_forward(muse_glimmer_modeling.MuseGlimmerTextAttention, _attention_forward)
+    muse_glimmer_modeling.MuseGlimmerTextDecoderLayer._halo_supports_attn_only_gc = True
     patch_layer_forward(muse_glimmer_modeling.MuseGlimmerTextDecoderLayer, _decoder_layer_forward)
