@@ -1,6 +1,7 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import contextlib
 import logging
 from typing import Any, ClassVar, Literal
 
@@ -659,24 +660,35 @@ class DistributedTrainerMixin(
             int(input_ids.shape[-1]) if isinstance(input_ids, torch.Tensor) and input_ids.ndim >= 2 else step_tokens
         )
         # Inputs still sit on CPU until super().training_step() calls _prepare_inputs(); read device off the model.
-        step_device = next((p.device for p in model.parameters()), torch.device("cpu"))
-        try:
-            with self._selective_gc.step(
+        selective_gc = getattr(self, "_selective_gc", None)
+        step_device = (
+            next((p.device for p in model.parameters()), torch.device("cpu"))
+            if model is not None
+            else torch.device("cpu")
+        )
+        step_scope = (
+            selective_gc.step(
                 self.state.global_step,
                 step_tokens,
                 step_device,
                 sync_gradients=sync_gradients,
                 seq_len=step_seq_len,
-            ):
+            )
+            if selective_gc is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            with step_scope:
                 loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             can_retry = (
-                self._selective_gc.did_skip_in_step
-                and self._selective_gc.microbatch_idx == 0
+                selective_gc is not None
+                and selective_gc.did_skip_in_step
+                and selective_gc.microbatch_idx == 0
                 and (not dist.is_initialized() or dist.get_world_size() == 1)
             )
-            if self._selective_gc.did_skip_in_step:
-                self._selective_gc.disable_on_oom()
+            if selective_gc is not None and selective_gc.did_skip_in_step:
+                selective_gc.disable_on_oom()
             if can_retry:
                 logger.warning(
                     "Selective gradient checkpointing hit OOM on microbatch 0; disabling it and retrying with full "
