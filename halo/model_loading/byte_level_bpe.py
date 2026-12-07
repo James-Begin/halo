@@ -86,7 +86,7 @@ _SIGNATURES = {
 
 
 def _start_build() -> LaunchLibrary | None:
-    if not env_flag("HALO_RAW_TEXT_GIGATOKEN") or not env_flag("HALO_BYTE_LEVEL_BPE", default=True):
+    if not env_flag("HALO_RAW_TEXT_GIGATOKEN", default=True) or not env_flag("HALO_BYTE_LEVEL_BPE", default=True):
         return None
     return LaunchLibrary(_SOURCE, _SIGNATURES, header=("unicode_classes.h", _UNICODE_GENERATOR))
 
@@ -250,7 +250,9 @@ def load_byte_level_bpe(payload: bytes) -> ByteLevelBPE | None:
         or head.keys() - {*model_head, *_EMPTY_AFFIXES, *free_keys, "ignore_merges"}
     ):
         return None
-    special_data = np.ascontiguousarray(np.frombuffer(b"".join(content for content, _ in added) or b"\0", dtype=np.uint8))
+    special_data = np.ascontiguousarray(
+        np.frombuffer(b"".join(content for content, _ in added) or b"\0", dtype=np.uint8)
+    )
     special_offsets = np.ascontiguousarray(np.cumsum([0, *(len(content) for content, _ in added)], dtype=np.int64))
     special_ids = np.ascontiguousarray(np.array([token_id for _, token_id in added], dtype=np.int32))
     payload_buf = ctypes.c_char_p(payload)

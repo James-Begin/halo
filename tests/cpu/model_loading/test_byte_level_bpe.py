@@ -298,10 +298,10 @@ def test_sentencepiece_files_it_cannot_reproduce_are_refused(compiled, edit):
     assert bpe.load_byte_level_bpe(_variant(edit, SENTENCEPIECE)) is None
 
 
-def test_nothing_compiles_without_the_raw_text_flag(monkeypatch):
-    monkeypatch.delenv("HALO_RAW_TEXT_GIGATOKEN", raising=False)
+def test_nothing_compiles_when_opted_out(monkeypatch):
+    monkeypatch.setenv("HALO_RAW_TEXT_GIGATOKEN", "0")
     assert bpe._start_build() is None
-    monkeypatch.setenv("HALO_RAW_TEXT_GIGATOKEN", "1")
+    monkeypatch.delenv("HALO_RAW_TEXT_GIGATOKEN", raising=False)
     monkeypatch.setenv("HALO_BYTE_LEVEL_BPE", "0")
     assert bpe._start_build() is None
 

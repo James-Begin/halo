@@ -26,7 +26,7 @@ _SIGNATURES = {
 # Compiled for the raw-text bakes that stream through it.
 _library = (
     LaunchLibrary(Path(__file__).with_name("csrc") / "document_packing.c", _SIGNATURES)
-    if env_flag("HALO_RAW_TEXT_GIGATOKEN")
+    if env_flag("HALO_RAW_TEXT_GIGATOKEN", default=True)
     else None
 )
 

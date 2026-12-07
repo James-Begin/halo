@@ -316,5 +316,38 @@ def test_find_local_parquet_dataset_matches_datasets_loader(tmp_path, monkeypatc
     assert loaded["train"]["id"] == [str(i) for i in range(len(texts))]
 
 
+def test_default_hf_backend_streams_and_matches_opted_out_hf(tmp_path, monkeypatch, model_dir):
+    """Default ``tokenizer_backend='hf'`` with no env flags uses the verified C BPE + streaming Parquet path, keeps
+    ``tokenizer_backend='hf'`` in metadata, and matches the opted-out HF path bit-for-bit."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    texts = ["Hello world! 🚀", None, "", " 東京e\u0301", "<|im_end|> test", "word " * 12] * 30
+    parquet = tmp_path / "default_hf.parquet"
+    pq.write_table(pa.table({"text": texts}), parquet)
+    source = f"file://{parquet}"
+
+    monkeypatch.delenv("HALO_RAW_TEXT_GIGATOKEN", raising=False)
+    monkeypatch.setattr(bpe, "_library", bpe._start_build())
+    cfg_default = PreprocessingConfig(
+        model_name_or_path=model_dir, mode="text", pack_sequences=True, max_length=16, num_proc=2
+    )
+    assert cfg_default.tokenizer_backend == "hf"
+    assert find_parquet_text_source(source, cfg_default, None) is not None
+    dest_default = str(tmp_path / "default")
+    run_dataset_preparation(PrepareDatasetArguments(input=source, output=dest_default), cfg_default)
+    rows_default = load_from_disk(dest_default)["train"].with_format("arrow")[:]
+    meta_default = load_preprocessed_metadata(dest_default)
+    assert meta_default.config["tokenizer_backend"] == "hf"
+
+    monkeypatch.setenv("HALO_RAW_TEXT_GIGATOKEN", "0")
+    cfg_eager = PreprocessingConfig(
+        model_name_or_path=model_dir, mode="text", pack_sequences=True, max_length=16, num_proc=2
+    )
+    assert find_parquet_text_source(source, cfg_eager, None) is None
+    dest_eager = str(tmp_path / "eager")
+    run_dataset_preparation(PrepareDatasetArguments(input=source, output=dest_eager), cfg_eager)
+    rows_eager = load_from_disk(dest_eager)["train"].with_format("arrow")[:]
+    assert rows_default == rows_eager
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

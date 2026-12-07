@@ -38,10 +38,15 @@ from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.sources.parquet_pages import read_text_page_metadata, row_group_windows
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
+from halo.env import env_flag
 from halo.hardware import available_cpu_count
 from halo.model_loading.byte_level_bpe import ByteLevelBPE
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
-from halo.model_loading.tokenizer_file import GigatokenDocumentTokenizer, find_raw_document_encoder
+from halo.model_loading.tokenizer_file import (
+    GigatokenDocumentTokenizer,
+    UnsupportedFileDocumentTokenizer,
+    find_raw_document_encoder,
+)
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
 
 logger = logging.getLogger(__name__)
@@ -64,6 +69,14 @@ class ParquetTextSource:
     batches: Iterator[pa.RecordBatch] | None = None
 
 
+def _fast_raw_text_enabled(config: PreprocessingConfig) -> bool:
+    """Use Halo's verified C BPE / streaming Parquet path for ``gigatoken``, and by default for ``hf`` unless opted
+    out via ``HALO_RAW_TEXT_GIGATOKEN=0``."""
+    return config.tokenizer_backend == "gigatoken" or (
+        config.tokenizer_backend == "hf" and env_flag("HALO_RAW_TEXT_GIGATOKEN", default=True)
+    )
+
+
 def find_parquet_text_source(
     path: str, config: PreprocessingConfig, test_size: float | None
 ) -> ParquetTextSource | None:
@@ -72,7 +85,7 @@ def find_parquet_text_source(
         not config.pack_sequences
         or config.mode != "text"
         or config.is_vlm
-        or config.tokenizer_backend != "gigatoken"
+        or not _fast_raw_text_enabled(config)
         or test_size
     ):
         return None
@@ -126,14 +139,15 @@ def prefetch_parquet_text(source: ParquetTextSource, config: PreprocessingConfig
             yield ParquetTextSource(source.path, source.column_names, reader, _parquet_batches(reader, config))
             return
         local = threading.local()
+        readers_lock = threading.Lock()
         with ExitStack() as readers, ThreadPoolExecutor(max_workers=decode_workers) as decoders:
 
             def decode(indexes: list[int]) -> pa.RecordBatch:
                 # Every read sets its ParquetFile's thread option, so a decoder never shares one.
                 if not hasattr(local, "pages"):
-                    local.pages = readers.enter_context(
-                        pq.ParquetFile(source.path, metadata=metadata, memory_map=True)
-                    )
+                    pf = pq.ParquetFile(source.path, metadata=metadata, memory_map=True)
+                    with readers_lock:
+                        local.pages = readers.enter_context(pf)
                 chunks = local.pages.read_row_groups(indexes, columns=[config.text_field], use_threads=False).column(0)
                 texts = chunks.chunk(0) if chunks.num_chunks == 1 else chunks.combine_chunks()
                 return pa.record_batch([texts], names=[config.text_field])
@@ -188,6 +202,7 @@ def find_local_parquet_dataset(path: str) -> DatasetDict | None:
 
         with ExitStack() as readers, ThreadPoolExecutor(max_workers=workers) as pool:
             local = threading.local()
+            readers_lock = threading.Lock()
 
             def read_window(meta: pq.FileMetaData, name: str, indexes: list[int]) -> pa.Array:
                 cache = getattr(local, "files", None)
@@ -195,7 +210,9 @@ def find_local_parquet_dataset(path: str) -> DatasetDict | None:
                     cache = local.files = {}
                 pf = cache.get(id(meta))
                 if pf is None:
-                    pf = cache[id(meta)] = readers.enter_context(pq.ParquetFile(key, metadata=meta, memory_map=True))
+                    opened = pq.ParquetFile(key, metadata=meta, memory_map=True)
+                    with readers_lock:
+                        pf = cache[id(meta)] = readers.enter_context(opened)
                 col = pf.read_row_groups(indexes, columns=[name], use_threads=False).column(0)
                 return col.chunk(0) if col.num_chunks == 1 else col.combine_chunks()
 
@@ -266,7 +283,7 @@ def tokenize_text_dataset(
     does not cover the config or tokenizer."""
     if (
         config.mode != "text"
-        or config.tokenizer_backend != "gigatoken"
+        or not _fast_raw_text_enabled(config)
         or config.train_on_completions_only
         or config.text_field not in dataset.column_names
     ):
@@ -345,7 +362,12 @@ def pack_parquet_text(source: ParquetTextSource, tokenizer, config: Preprocessin
         encoder = tokenizer
     else:
         reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
-        encoder = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+        if config.tokenizer_backend == "hf":
+            encoder = find_raw_document_encoder(tokenizer)
+            if encoder is None:
+                raise UnsupportedFileDocumentTokenizer(config.model_name_or_path)
+        else:
+            encoder = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     eos_id = tokenizer.eos_token_id if config.append_eos else None
     available = available_cpu_count()
     workers = min(available, max(1, resolve_map_num_proc(config.num_proc)))

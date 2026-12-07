@@ -126,13 +126,23 @@ class UnsupportedFileDocumentTokenizer(ValueError):
 
 @contextmanager
 def _load_document_encoders(
-    payload: bytes, eos: str | None, specials: list[str], added: dict, probes: list[str], rebuilt: str | None
-) -> Iterator[tuple[Any, Callable[[], dict | None]]]:
+    payload: bytes,
+    eos: str | None,
+    specials: list[str],
+    added: dict,
+    probes: list[str],
+    rebuilt: str | None,
+    *,
+    allow_gigatoken: bool = True,
+) -> Iterator[tuple[Any, Callable[[], dict | None] | None]]:
     """Build the native encoder and, in a child process, the Hugging Face reference that checks it. Gigatoken's
     constructor holds the GIL, so the child starts first; Halo's encoder loads first and hands the child the file
     trimmed to the merges the probes can use."""
     script = Path(__file__).with_name("tokenizer_file_reference.py")
     native = load_byte_level_bpe(payload)
+    if native is None and (not allow_gigatoken or gigatoken is None):
+        yield None, None
+        return
     # A seekable input lets the child read the whole snapshot while the native call holds the GIL.
     with tempfile.TemporaryFile() as snapshot, tempfile.TemporaryFile() as output:
         snapshot.write(json.dumps((eos, specials, added, probes, rebuilt)).encode() + b"\n")
@@ -174,15 +184,17 @@ def find_raw_document_encoder(tokenizer: Any) -> GigatokenDocumentTokenizer | No
 
 
 @contextmanager
-def open_file_document_tokenizer(directory: str) -> Iterator[GigatokenDocumentTokenizer | None]:
-    """Build Gigatoken straight from ``tokenizer.json`` for a plain tokenizer, ``None`` otherwise. Its IDs are checked
-    against Hugging Face Tokenizers on exit, so the caller must keep every result staged until then."""
+def open_file_document_tokenizer(
+    directory: str, *, allow_gigatoken: bool = True
+) -> Iterator[GigatokenDocumentTokenizer | None]:
+    """Build Halo's verified C BPE (or Gigatoken when ``allow_gigatoken`` is True) straight from ``tokenizer.json``
+    for a plain tokenizer, ``None`` otherwise. Its IDs are checked against Hugging Face Tokenizers on exit, so the
+    caller must keep every result staged until then."""
     path = Path(directory)
     model_file = path / "tokenizer.json"
     config_file = path / "tokenizer_config.json"
     if (
-        gigatoken is None
-        or not model_file.is_file()
+        not model_file.is_file()
         or not config_file.is_file()
         # Transformers only considers Tekken when its optional backend is available.
         or (is_mistral_common_available() and (path / "tekken.json").exists())
@@ -213,10 +225,15 @@ def open_file_document_tokenizer(directory: str) -> Iterator[GigatokenDocumentTo
 
     probes = [*PROBE_TEXTS, " text between ".join(specials[:MAX_SPECIAL_TOKEN_PROBES])]
     eos = settings.get("eos_token")
-    with _load_document_encoders(model_file.read_bytes(), eos, specials, added or {}, probes, rebuilt) as (
+    with _load_document_encoders(
+        model_file.read_bytes(), eos, specials, added or {}, probes, rebuilt, allow_gigatoken=allow_gigatoken
+    ) as (
         native,
         reference_result,
     ):
+        if native is None or reference_result is None:
+            yield None
+            return
         ids = native.encode(eos) if eos is not None else ()
         eos_id = int(ids[0]) if len(ids) == 1 else None
         vocabulary = native.vocab_size

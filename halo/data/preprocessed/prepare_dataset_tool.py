@@ -39,6 +39,7 @@ from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_file import (
     GigatokenDocumentTokenizer,
     UnsupportedFileDocumentTokenizer,
+    find_raw_document_encoder,
     open_file_document_tokenizer,
 )
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
@@ -306,12 +307,26 @@ def bake(
 
 def _bake_parquet_text(
     source: ParquetTextSource, config: PreprocessingConfig, hf_config: PreTrainedConfig, staged: str, scratch: str
-) -> None:
-    def write(tokenizer_context: AbstractContextManager[GigatokenDocumentTokenizer | None]) -> None:
+) -> PreTrainedTokenizer | None:
+    """Stream a local Parquet text bake; returns an already-loaded HF tokenizer if C BPE cannot cover it (so the caller
+    falls back without loading the tokenizer twice), or ``None`` once the streamed bake succeeded."""
+    allow_gigatoken = config.tokenizer_backend == "gigatoken"
+
+    def write(
+        tokenizer_context: AbstractContextManager[GigatokenDocumentTokenizer | None],
+    ) -> PreTrainedTokenizer | None:
         with prefetch_parquet_text(source, config) as prefetched, tokenizer_context as tokenizer:
             if tokenizer is None:
-                tokenizer = load_tokenizer(config)
+                loaded = load_tokenizer(config)
+                if not allow_gigatoken:
+                    encoder = find_raw_document_encoder(loaded)
+                    if encoder is None:
+                        return loaded
+                    tokenizer = encoder
+                else:
+                    tokenizer = loaded
             bake({"train": prefetched}, tokenizer, config, staged, scratch)
+            return None
 
     if not (
         config.trust_remote_code
@@ -323,12 +338,10 @@ def _bake_parquet_text(
         or getattr(hf_config, "model_name", None) in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
     ):
         try:
-            write(open_file_document_tokenizer(config.model_name_or_path))
+            return write(open_file_document_tokenizer(config.model_name_or_path, allow_gigatoken=allow_gigatoken))
         except UnsupportedFileDocumentTokenizer:
             shutil.rmtree(staged, ignore_errors=True)
-        else:
-            return
-    write(contextlib.nullcontext())
+    return write(contextlib.nullcontext())
 
 
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
@@ -394,11 +407,19 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_remote_output(output_type, output_key, scratch, args)
         try:
             stream = find_parquet_text_source(args.input, config, args.test_size) if config.pack_sequences else None
+            fallback_tokenizer: PreTrainedTokenizer | None = None
+            streamed = False
             if stream is not None:
                 require_declared_columns({"train": stream}, config, args.input)
-                _bake_parquet_text(stream, config, hf_config, staged, scratch)
-            else:
-                tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+                fallback_tokenizer = _bake_parquet_text(stream, config, hf_config, staged, scratch)
+                streamed = fallback_tokenizer is None
+            if not streamed:
+                shutil.rmtree(staged, ignore_errors=True)
+                tokenizer_or_processor = (
+                    fallback_tokenizer
+                    if fallback_tokenizer is not None
+                    else (load_vlm_processor(config) if config.is_vlm else load_tokenizer(config))
+                )
                 dataset = load_input_dataset(args)
                 require_declared_columns(dataset, config, args.input)
                 bake(dataset, tokenizer_or_processor, config, staged, scratch)
