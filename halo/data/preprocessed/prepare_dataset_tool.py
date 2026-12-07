@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -14,13 +15,20 @@ from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedConfig, PreTrainedTokenizer
+from transformers.models.auto.tokenization_auto import MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.parquet_text import (
+    ParquetTextSource,
+    find_local_parquet_dataset,
+    find_parquet_text_source,
+    prefetch_parquet_text,
+)
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
@@ -28,6 +36,12 @@ from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_datas
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
+from halo.model_loading.tokenizer_file import (
+    GigatokenDocumentTokenizer,
+    UnsupportedFileDocumentTokenizer,
+    find_raw_document_encoder,
+    open_file_document_tokenizer,
+)
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -111,7 +125,9 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    dataset = find_local_parquet_dataset(args.input)
+    if dataset is None:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -145,7 +161,9 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     return dataset
 
 
-def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, source: str) -> None:
+def require_declared_columns(
+    dataset: DatasetDict | dict[str, ParquetTextSource], config: PreprocessingConfig, source: str
+) -> None:
     """Refuse a column knob naming no column of the baked splits, before a map worker dies on a bare ``KeyError`` or an
     optional column is silently left out."""
     rendered = "text_field" if config.mode == "text" else "conversation_field"
@@ -258,7 +276,11 @@ def bake_scratch_path(destination: str) -> str:
 
 
 def bake(
-    dataset: DatasetDict, tokenizer_or_processor, config: PreprocessingConfig, output_dir: str, scratch: str
+    dataset: DatasetDict | dict[str, ParquetTextSource],
+    tokenizer_or_processor,
+    config: PreprocessingConfig,
+    output_dir: str,
+    scratch: str,
 ) -> None:
     """Every intermediate map writes ``scratch``, cleared of a killed bake's first and removed afterwards, since no
     later run re-reads them."""
@@ -281,6 +303,45 @@ def bake(
     else:
         logger.info(f"Packed: {metadata.packed}")
     logger.info("=" * 60)
+
+
+def _bake_parquet_text(
+    source: ParquetTextSource, config: PreprocessingConfig, hf_config: PreTrainedConfig, staged: str, scratch: str
+) -> PreTrainedTokenizer | None:
+    """Stream a local Parquet text bake; returns an already-loaded HF tokenizer if C BPE cannot cover it (so the caller
+    falls back without loading the tokenizer twice), or ``None`` once the streamed bake succeeded."""
+    allow_gigatoken = config.tokenizer_backend == "gigatoken"
+
+    def write(
+        tokenizer_context: AbstractContextManager[GigatokenDocumentTokenizer | None],
+    ) -> PreTrainedTokenizer | None:
+        with prefetch_parquet_text(source, config) as prefetched, tokenizer_context as tokenizer:
+            if tokenizer is None:
+                loaded = load_tokenizer(config)
+                if not allow_gigatoken:
+                    encoder = find_raw_document_encoder(loaded)
+                    if encoder is None:
+                        return loaded
+                    tokenizer = encoder
+                else:
+                    tokenizer = loaded
+            bake({"train": prefetched}, tokenizer, config, staged, scratch)
+            return None
+
+    if not (
+        config.trust_remote_code
+        or config.pad_token
+        or config.eos_token
+        or config.bos_token
+        or config.chat_template
+        or hf_config.model_type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+        or getattr(hf_config, "model_name", None) in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+    ):
+        try:
+            return write(open_file_document_tokenizer(config.model_name_or_path, allow_gigatoken=allow_gigatoken))
+        except UnsupportedFileDocumentTokenizer:
+            shutil.rmtree(staged, ignore_errors=True)
+    return write(contextlib.nullcontext())
 
 
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
@@ -344,11 +405,24 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
-        require_declared_columns(dataset, config, args.input)
         try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
+            stream = find_parquet_text_source(args.input, config, args.test_size) if config.pack_sequences else None
+            fallback_tokenizer: PreTrainedTokenizer | None = None
+            streamed = False
+            if stream is not None:
+                require_declared_columns({"train": stream}, config, args.input)
+                fallback_tokenizer = _bake_parquet_text(stream, config, hf_config, staged, scratch)
+                streamed = fallback_tokenizer is None
+            if not streamed:
+                shutil.rmtree(staged, ignore_errors=True)
+                tokenizer_or_processor = (
+                    fallback_tokenizer
+                    if fallback_tokenizer is not None
+                    else (load_vlm_processor(config) if config.is_vlm else load_tokenizer(config))
+                )
+                dataset = load_input_dataset(args)
+                require_declared_columns(dataset, config, args.input)
+                bake(dataset, tokenizer_or_processor, config, staged, scratch)
             if output_type == "local":
                 publish_local_output(staged, destination)
         except BaseException:

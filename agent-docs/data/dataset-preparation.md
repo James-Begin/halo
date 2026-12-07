@@ -84,6 +84,8 @@ and last 64 rows raises when every label is `-100`.
 
 `--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
 
+To use Gigatoken for raw-text bakes without changing a recipe, set `HALO_RAW_TEXT_GIGATOKEN=1`; the artifact records `tokenizer_backend: gigatoken`.
+
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
 That is `PADDED_SPAN_POLICY` (no end-of-sequence fallback), and `PACKED_SPAN_POLICY` under `--pack_sequences`, where a turn with no terminator anywhere, and no other role's turn after it, ends at the sequence end. Preprocessed and runtime training therefore see identical loss masks, image tokens included (masked after the span refill on both paths).
@@ -270,6 +272,43 @@ scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
+
+A packed Gigatoken bake of a local Parquet string column with no requested test split streams that column
+directly, writing Gigatoken's native token buffers to Arrow without Python lists. The reader decodes independent
+groups of pages, or else the file's row groups, in parallel, in windows of at most the column's compressed bytes over
+the decoder count (up to 16) and 32 MiB, so the first wave of decoders covers a file of up to 512 MiB; packing
+preserves source order across them. Plain local Parquet files without custom feature metadata decode into Arrow in
+parallel the same way in `load_input_dataset`. When the bake uses Halo's C encoder it scales directly to the worker
+count; otherwise, when the bake can use all available CPUs, Gigatoken parallelizes encoding in its native thread pool
+instead of using multiple Python workers. Plain local `tokenizer.json` assets load directly, and their IDs are checked
+against Hugging Face Tokenizers before the bake is published. That covers a tokenizer class that only rebuilds the
+file's pipeline in its constructor (`GemmaTokenizer`, `Qwen2Tokenizer`) once the pipeline it builds and the added tokens
+it keeps match the file's; tokenizer overrides or a selected Tekken backend use Transformers.
+
+A byte-level BPE file that splits on the Tekken regex (Mistral, Nemotron), the o200k one (gpt-oss, Inkling 2, Muse
+Glimmer, Muse Spark) or Qwen's after NFC, and a SentencePiece-style file (Gemma: spaces become U+2581, no split, byte
+fallback), load into Halo's own C encoder instead of Gigatoken (`halo/model_loading/byte_level_bpe.py`,
+`csrc/byte_level_bpe.c`), both for streamed packed bakes and for raw-text `tokenize_dataset` calls.
+Its loader reads the vocabulary, then the merges in parallel chunks, in 30 to 100 ms where Gigatoken's `from_json`
+holds the GIL for 250 to 570 ms. Its threads share one cache of short pieces, each thread filling its own share of the
+slots, and keep longer ones in caches of their own. A SentencePiece segment is one BPE word, which the encoder splits
+where a U+2581 run starts or next to an ASCII non-letter, unless a vocabulary entry spans that point there. Any other
+file, or a host without a C compiler, keeps Gigatoken; `HALO_BYTE_LEVEL_BPE=0` turns it off. The Hugging Face check of
+this encoder builds the file with only the merges whose result occurs in its normalized probe texts
+(`ByteLevelBPE.reference_payload`): BPE merges only tokens that sit side by side in a piece, so the probes encode as
+with every merge, in a fraction of the time. `csrc/generate_unicode_classes.py` generates `unicode_classes.h` into the
+build directory from the installed `tokenizers` regex and NFC tables before compiling `byte_level_bpe.c`.
+
+Under `HALO_RAW_TEXT_GIGATOKEN` the best-fit decreasing packer (`halo/data/pipeline/document_packing.py`) runs its layout and EOS
+gather in `csrc/document_packing.c` instead of 1.4 ms of Python per 1,000 documents, and keeps the Python path where no
+compiler exists. Both C files build through `LaunchLibrary` (`halo/kernels/launch_library.py`): the compiler runs in the
+background from import into a fresh temporary directory and the library loads on first use, so no launch reuses
+another's library.
+
+Best-fit decreasing packing copies token spans after ordering and truncation, then adds EOS where it
+fits. Only the packed rows pass through scratch, and when they fit in one output shard the artifact reuses that
+Arrow file if scratch and the output share a filesystem and file access attributes. An input that needs feature
+decoding or a random train/test split uses the dataset loader.
 
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat

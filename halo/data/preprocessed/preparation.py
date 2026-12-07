@@ -10,6 +10,7 @@ from datasets import Dataset, DatasetDict
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
+from halo.data.preprocessed.parquet_text import ParquetTextSource, pack_parquet_text, save_streamed_artifact
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
@@ -91,7 +92,9 @@ def _warn_on_shard_count_ceiling(shard_indices: dict[str, ShardIndex], requested
     )
 
 
-def _reject_unconsumed_image_columns(dataset: Dataset | DatasetDict, config: PreprocessingConfig) -> None:
+def _reject_unconsumed_image_columns(
+    dataset: Dataset | DatasetDict | dict[str, ParquetTextSource], config: PreprocessingConfig
+) -> None:
     """Refuse a source image column (the spellings the runtime dispatch routes on) no ``images_field`` names:
     tokenization drops every source column, so its images would vanish without a diagnostic."""
     unconsumed = sorted(carried_image_columns(dataset) - {config.images_field})
@@ -105,7 +108,9 @@ def _reject_unconsumed_image_columns(dataset: Dataset | DatasetDict, config: Pre
     )
 
 
-def _resolve_baked_splits(dataset: Dataset | DatasetDict) -> tuple[Dataset | None, Dataset | None]:
+def _resolve_baked_splits(
+    dataset: Dataset | DatasetDict | dict[str, ParquetTextSource],
+) -> tuple[Dataset | ParquetTextSource | None, Dataset | ParquetTextSource | None]:
     """``(train, test)``, a lone ``validation`` split baked as ``test``; any other split is left out with a warning."""
     if isinstance(dataset, Dataset):
         return dataset, None
@@ -119,7 +124,7 @@ def _resolve_baked_splits(dataset: Dataset | DatasetDict) -> tuple[Dataset | Non
 
 
 def _tokenize_splits(
-    splits: dict[str, Dataset | None],
+    splits: dict[str, Dataset | ParquetTextSource | None],
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
@@ -128,6 +133,9 @@ def _tokenize_splits(
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
+            continue
+        if isinstance(split_data, ParquetTextSource):
+            tokenized[split] = pack_parquet_text(split_data, tokenizer_or_processor, config, split)
             continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
@@ -161,7 +169,11 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
 
 
 def _write_artifact(
-    splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
+    splits: dict[str, Dataset],
+    metadata: PreprocessedDatasetMetadata,
+    config: PreprocessingConfig,
+    output_dir: str,
+    streamed_splits: tuple[str, ...],
 ) -> dict[str, ShardIndex] | None:
     """Save the splits, sharded at ``num_shards > 1``, then the stamp; returns a sharded artifact's shard indices."""
     os.makedirs(output_dir, exist_ok=True)
@@ -176,7 +188,10 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        if streamed_splits:
+            save_streamed_artifact(splits, output_dir, streamed_splits)
+        else:
+            DatasetDict(splits).save_to_disk(output_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
@@ -184,7 +199,7 @@ def _write_artifact(
 
 
 def preprocess_dataset(
-    dataset: Dataset | DatasetDict,
+    dataset: Dataset | DatasetDict | dict[str, ParquetTextSource],
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     output_dir: str | None = None,
@@ -233,7 +248,8 @@ def preprocess_dataset(
     )
     result = {**tokenized, "metadata": metadata}
     if output_dir is not None:
-        shard_indices = _write_artifact(tokenized, metadata, config, output_dir)
+        streamed_splits = tuple(split for split, data in splits.items() if isinstance(data, ParquetTextSource))
+        shard_indices = _write_artifact(tokenized, metadata, config, output_dir, streamed_splits)
         if shard_indices is not None:
             result["shard_indices"] = shard_indices
     return result
