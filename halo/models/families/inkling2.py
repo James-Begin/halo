@@ -301,6 +301,8 @@ def _dynamic_short_convolution_forward(upstream):
                 and cache is None
                 and conv_mask is None
                 and kwargs.get("seq_idx") is None
+                and hidden_states.shape[-1] % self.num_heads == 0
+                and hidden_states.shape[-1] // self.num_heads <= 256
             ):
                 batch_size, seq_len, _ = hidden_states.shape
                 dyn = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, self.conv_kernel_size)

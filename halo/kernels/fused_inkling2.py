@@ -216,16 +216,42 @@ class _FusedAttentionResidual(torch.autograd.Function):
         scores = torch.empty((n_tokens, n_blocks, num_q), device=part.device, dtype=torch.float32)
         block_h, warps = _row_block_warps(width)
         _attn_res_stats_kernel[(n_tokens, n_blocks)](
-            blk, part, q2d, rstd, scores, n_tokens, n_blocks, width,
-            blk.stride(0), blk.stride(1), part.stride(0), q2d.stride(0),
-            eps, inv_sqrt_h, NUM_Q=num_q, BLOCK_H=block_h, num_warps=warps,
+            blk,
+            part,
+            q2d,
+            rstd,
+            scores,
+            n_tokens,
+            n_blocks,
+            width,
+            blk.stride(0),
+            blk.stride(1),
+            part.stride(0),
+            q2d.stride(0),
+            eps,
+            inv_sqrt_h,
+            NUM_Q=num_q,
+            BLOCK_H=block_h,
+            num_warps=warps,
         )
         weights = torch.softmax(scores, dim=1)
         out = torch.empty((n_tokens, num_q, width), device=part.device, dtype=torch.float32)
         _attn_res_mix_fwd_kernel[(n_tokens, triton.cdiv(width, _MIX_BLOCK_H))](
-            blk, part, weights, rstd, out, n_tokens, n_blocks, width,
-            blk.stride(0), blk.stride(1), part.stride(0), out.stride(0), out.stride(1),
-            NUM_Q=num_q, BLOCK_H=_MIX_BLOCK_H,
+            blk,
+            part,
+            weights,
+            rstd,
+            out,
+            n_tokens,
+            n_blocks,
+            width,
+            blk.stride(0),
+            blk.stride(1),
+            part.stride(0),
+            out.stride(0),
+            out.stride(1),
+            NUM_Q=num_q,
+            BLOCK_H=_MIX_BLOCK_H,
         )
         ctx.save_for_backward(blk, part, q2d, rstd, weights)
         ctx.lead_shape = lead_shape
@@ -247,9 +273,25 @@ class _FusedAttentionResidual(torch.autograd.Function):
         dx_q = torch.empty((n_tokens, n_blocks, num_q), device=part.device, dtype=torch.float32)
         block_h, warps = _row_block_warps(width)
         _attn_res_bwd_stats_kernel[(n_tokens, n_blocks)](
-            blk, part, q2d, dy, dx_dy, dx_q, n_tokens, n_blocks, width,
-            blk.stride(0), blk.stride(1), part.stride(0), q2d.stride(0), dy.stride(0), dy.stride(1),
-            inv_sqrt_h, NUM_Q=num_q, BLOCK_H=block_h, num_warps=warps,
+            blk,
+            part,
+            q2d,
+            dy,
+            dx_dy,
+            dx_q,
+            n_tokens,
+            n_blocks,
+            width,
+            blk.stride(0),
+            blk.stride(1),
+            part.stride(0),
+            q2d.stride(0),
+            dy.stride(0),
+            dy.stride(1),
+            inv_sqrt_h,
+            NUM_Q=num_q,
+            BLOCK_H=block_h,
+            num_warps=warps,
         )
         dw = rstd.unsqueeze(-1) * dx_dy
         ds = weights * (dw - (weights * dw).sum(dim=1, keepdim=True))
@@ -258,9 +300,31 @@ class _FusedAttentionResidual(torch.autograd.Function):
         dblk = torch.empty_like(blk)
         dpart = torch.empty_like(part)
         _attn_res_bwd_dx_kernel[(n_tokens, n_blocks, triton.cdiv(width, _MIX_BLOCK_H))](
-            blk, part, q2d, dy, weights, ds, rstd, c, dblk, dpart, n_tokens, n_blocks, width,
-            blk.stride(0), blk.stride(1), part.stride(0), q2d.stride(0), dy.stride(0), dy.stride(1),
-            dblk.stride(0), dblk.stride(1), dpart.stride(0), inv_sqrt_h, NUM_Q=num_q, BLOCK_H=_MIX_BLOCK_H,
+            blk,
+            part,
+            q2d,
+            dy,
+            weights,
+            ds,
+            rstd,
+            c,
+            dblk,
+            dpart,
+            n_tokens,
+            n_blocks,
+            width,
+            blk.stride(0),
+            blk.stride(1),
+            part.stride(0),
+            q2d.stride(0),
+            dy.stride(0),
+            dy.stride(1),
+            dblk.stride(0),
+            dblk.stride(1),
+            dpart.stride(0),
+            inv_sqrt_h,
+            NUM_Q=num_q,
+            BLOCK_H=_MIX_BLOCK_H,
         )
         dq = None
         if ctx.needs_input_grad[2]:
@@ -359,9 +423,9 @@ def _short_conv_bwd_dx_kernel(
         w = tl.load(w_ptr + d * stride_wd + (K - 1 - lag), mask=d_mask, other=0.0).to(tl.float32)
         dst_s = s + lag
         dst_mask = (dst_s < seq_len)[:, None] & mask
-        dyv = tl.load(
-            dy_ptr + b * stride_dyb + dst_s[:, None] * stride_dys + d[None, :], mask=dst_mask, other=0.0
-        ).to(tl.float32)
+        dyv = tl.load(dy_ptr + b * stride_dyb + dst_s[:, None] * stride_dys + d[None, :], mask=dst_mask, other=0.0).to(
+            tl.float32
+        )
         acc += dyv * w[None, :]
     dx = (acc * inv_scale).to(dy_cur.dtype)
     tl.store(dx_ptr + b * stride_dxb + s[:, None] * stride_dxs + d[None, :], dx, mask=mask)
@@ -377,9 +441,21 @@ class _FusedShortConv(torch.autograd.Function):
         inv_scale = 1.0 / math.sqrt(kernel_size + 1)
         grid = (batch_size * triton.cdiv(seq_len, _CONV_BLOCK_S), triton.cdiv(hidden, _CONV_BLOCK_D))
         _short_conv_fwd_kernel[grid](
-            x_c, w_c, out, batch_size, seq_len, hidden,
-            x_c.stride(0), x_c.stride(1), out.stride(0), out.stride(1), w_c.stride(0),
-            inv_scale, K=kernel_size, BLOCK_S=_CONV_BLOCK_S, BLOCK_D=_CONV_BLOCK_D,
+            x_c,
+            w_c,
+            out,
+            batch_size,
+            seq_len,
+            hidden,
+            x_c.stride(0),
+            x_c.stride(1),
+            out.stride(0),
+            out.stride(1),
+            w_c.stride(0),
+            inv_scale,
+            K=kernel_size,
+            BLOCK_S=_CONV_BLOCK_S,
+            BLOCK_D=_CONV_BLOCK_D,
         )
         ctx.save_for_backward(x_c if weight.requires_grad else torch.empty(0, device=x.device), w_c)
         ctx.kernel_size = kernel_size
@@ -395,9 +471,21 @@ class _FusedShortConv(torch.autograd.Function):
         dx = torch.empty_like(dy_c)
         grid = (batch_size * triton.cdiv(seq_len, _CONV_BLOCK_S), triton.cdiv(hidden, _CONV_BLOCK_D))
         _short_conv_bwd_dx_kernel[grid](
-            dy_c, w_c, dx, batch_size, seq_len, hidden,
-            dy_c.stride(0), dy_c.stride(1), dx.stride(0), dx.stride(1), w_c.stride(0),
-            inv_scale, K=k, BLOCK_S=_CONV_BLOCK_S, BLOCK_D=_CONV_BLOCK_D,
+            dy_c,
+            w_c,
+            dx,
+            batch_size,
+            seq_len,
+            hidden,
+            dy_c.stride(0),
+            dy_c.stride(1),
+            dx.stride(0),
+            dx.stride(1),
+            w_c.stride(0),
+            inv_scale,
+            K=k,
+            BLOCK_S=_CONV_BLOCK_S,
+            BLOCK_D=_CONV_BLOCK_D,
         )
         dw = None
         if ctx.needs_input_grad[1]:
@@ -555,10 +643,26 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         block_hd = triton.next_power_of_2(head_dim)
         grid = (batch_size * triton.cdiv(seq_len, _CONV_BLOCK_S), num_heads)
         _dyn_short_conv_fwd_kernel[grid](
-            x_c, sw_c, dw_c, out, batch_size, seq_len, num_heads, head_dim,
-            x_c.stride(0), x_c.stride(1), out.stride(0), out.stride(1),
-            sw_c.stride(0), dw_c.stride(0), dw_c.stride(1), dw_c.stride(2),
-            inv_scale, K=kernel_size, BLOCK_S=_CONV_BLOCK_S, BLOCK_HD=block_hd,
+            x_c,
+            sw_c,
+            dw_c,
+            out,
+            batch_size,
+            seq_len,
+            num_heads,
+            head_dim,
+            x_c.stride(0),
+            x_c.stride(1),
+            out.stride(0),
+            out.stride(1),
+            sw_c.stride(0),
+            dw_c.stride(0),
+            dw_c.stride(1),
+            dw_c.stride(2),
+            inv_scale,
+            K=kernel_size,
+            BLOCK_S=_CONV_BLOCK_S,
+            BLOCK_HD=block_hd,
         )
         ctx.save_for_backward(x_c, sw_c, dw_c)
         ctx.kernel_size = kernel_size
@@ -578,10 +682,30 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         block_hd = triton.next_power_of_2(head_dim)
         grid = (batch_size * triton.cdiv(seq_len, _CONV_BLOCK_S), num_heads)
         _dyn_short_conv_bwd_kernel[grid](
-            x_c, dy_c, sw_c, dw_c, dx, ddw, batch_size, seq_len, num_heads, head_dim,
-            x_c.stride(0), x_c.stride(1), dy_c.stride(0), dy_c.stride(1), dx.stride(0), dx.stride(1),
-            sw_c.stride(0), dw_c.stride(0), dw_c.stride(1), dw_c.stride(2),
-            inv_scale, K=k, BLOCK_S=_CONV_BLOCK_S, BLOCK_HD=block_hd,
+            x_c,
+            dy_c,
+            sw_c,
+            dw_c,
+            dx,
+            ddw,
+            batch_size,
+            seq_len,
+            num_heads,
+            head_dim,
+            x_c.stride(0),
+            x_c.stride(1),
+            dy_c.stride(0),
+            dy_c.stride(1),
+            dx.stride(0),
+            dx.stride(1),
+            sw_c.stride(0),
+            dw_c.stride(0),
+            dw_c.stride(1),
+            dw_c.stride(2),
+            inv_scale,
+            K=k,
+            BLOCK_S=_CONV_BLOCK_S,
+            BLOCK_HD=block_hd,
         )
         dsw = None
         if ctx.needs_input_grad[1]:
@@ -601,7 +725,18 @@ class _FusedDynamicShortConv(torch.autograd.Function):
 def fused_dynamic_short_conv(
     x: torch.Tensor, static_weight: torch.Tensor, dynamic_weights: torch.Tensor, kernel_size: int
 ) -> torch.Tensor:
-    """Coalesced ``[B, S, D]`` dynamic short conv + residual + ``/ sqrt(2K + 1)``."""
+    """Coalesced ``[B, S, D]`` dynamic short conv + residual + ``/ sqrt(2K + 1)``; falls back to eager above head_dim 256."""
+    batch_size, seq_len, hidden = x.shape
+    num_heads = dynamic_weights.shape[2]
+    head_dim = hidden // num_heads
+    if not x.is_cuda or head_dim > 256 or hidden % num_heads != 0:
+        weights = static_weight.float().T.view(num_heads, head_dim, kernel_size) + dynamic_weights.float().unsqueeze(3)
+        residual = x.float()
+        padded = torch.nn.functional.pad(residual.transpose(1, 2), (kernel_size - 1, 0))
+        windows = padded.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
+        windows = windows.reshape(batch_size, seq_len, num_heads, head_dim, kernel_size)
+        out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden)
+        return ((out + residual) / math.sqrt(2 * kernel_size + 1)).to(x.dtype)
     return _FusedDynamicShortConv.apply(x, static_weight, dynamic_weights, kernel_size)
 
 
@@ -688,8 +823,19 @@ class _DualRMSNormCat(torch.autograd.Function):
         rstd_b = torch.empty((n_rows,), device=a.device, dtype=torch.float32)
         block_h, warps = _row_block_warps(width)
         _dual_rms_norm_cat_fwd_kernel[(n_rows, 2)](
-            a2d, b2d, out, rstd_a, rstd_b, n_rows, width,
-            a2d.stride(0), b2d.stride(0), out.stride(0), eps, BLOCK_H=block_h, num_warps=warps,
+            a2d,
+            b2d,
+            out,
+            rstd_a,
+            rstd_b,
+            n_rows,
+            width,
+            a2d.stride(0),
+            b2d.stride(0),
+            out.stride(0),
+            eps,
+            BLOCK_H=block_h,
+            num_warps=warps,
         )
         ctx.save_for_backward(a2d, b2d, rstd_a, rstd_b)
         ctx.shape = shape
@@ -704,9 +850,22 @@ class _DualRMSNormCat(torch.autograd.Function):
         db = torch.empty_like(b2d)
         block_h, warps = _row_block_warps(width)
         _dual_rms_norm_cat_bwd_kernel[(n_rows, 2)](
-            a2d, b2d, dy2d, rstd_a, rstd_b, da, db, n_rows, width,
-            a2d.stride(0), b2d.stride(0), dy2d.stride(0), da.stride(0), db.stride(0),
-            BLOCK_H=block_h, num_warps=warps,
+            a2d,
+            b2d,
+            dy2d,
+            rstd_a,
+            rstd_b,
+            da,
+            db,
+            n_rows,
+            width,
+            a2d.stride(0),
+            b2d.stride(0),
+            dy2d.stride(0),
+            da.stride(0),
+            db.stride(0),
+            BLOCK_H=block_h,
+            num_warps=warps,
         )
         return da.view(ctx.shape), db.view(ctx.shape), None, None
 

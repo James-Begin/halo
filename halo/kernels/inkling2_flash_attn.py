@@ -95,8 +95,12 @@ def _fwd_kernel(
     v_base = v_ptr + b * stride_vb + kv_h * stride_vh
     pb_base = pb_ptr + b * stride_pbb + h * stride_pbh
 
-    q = tl.load(q_base + offs_m64[:, None] * stride_qm + offs_d[None, :], mask=m_mask[:, None] & d_mask[None, :], other=0.0)
-    sink = tl.load(sink_ptr + b * stride_sb + h * stride_sh + offs_m64 * stride_sm, mask=m_mask, other=0.0).to(tl.float32)
+    q = tl.load(
+        q_base + offs_m64[:, None] * stride_qm + offs_d[None, :], mask=m_mask[:, None] & d_mask[None, :], other=0.0
+    )
+    sink = tl.load(sink_ptr + b * stride_sb + h * stride_sh + offs_m64 * stride_sm, mask=m_mask, other=0.0).to(
+        tl.float32
+    )
 
     m_i = sink * _LOG2E
     l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
@@ -126,8 +130,12 @@ def _fwd_kernel(
         offs_n = k_curr + tl.arange(0, BLOCK_N)
         offs_n64 = offs_n.to(tl.int64)
         n_mask = offs_n < Q
-        k = tl.load(k_base + offs_n64[:, None] * stride_kn + offs_d[None, :], mask=n_mask[:, None] & d_mask[None, :], other=0.0)
-        v = tl.load(v_base + offs_n64[:, None] * stride_vn + offs_d[None, :], mask=n_mask[:, None] & d_mask[None, :], other=0.0)
+        k = tl.load(
+            k_base + offs_n64[:, None] * stride_kn + offs_d[None, :], mask=n_mask[:, None] & d_mask[None, :], other=0.0
+        )
+        v = tl.load(
+            v_base + offs_n64[:, None] * stride_vn + offs_d[None, :], mask=n_mask[:, None] & d_mask[None, :], other=0.0
+        )
         qk = tl.dot(q, tl.trans(k)) * sm_scale_log2
 
         dist = offs_m[:, None] - offs_n[None, :]
@@ -195,14 +203,24 @@ def _bwd_preprocess_kernel(
     m_mask = offs_m < Q
     mask_2d = m_mask[:, None] & (offs_d[None, :] < HEAD_DIM)
 
-    o = tl.load(o_ptr + b * stride_ob + offs_m64[:, None] * stride_om + h * stride_oh + offs_d[None, :], mask=mask_2d, other=0.0).to(tl.float32)
-    do = tl.load(do_ptr + b * stride_dob + offs_m64[:, None] * stride_dom + h * stride_doh + offs_d[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+    o = tl.load(
+        o_ptr + b * stride_ob + offs_m64[:, None] * stride_om + h * stride_oh + offs_d[None, :],
+        mask=mask_2d,
+        other=0.0,
+    ).to(tl.float32)
+    do = tl.load(
+        do_ptr + b * stride_dob + offs_m64[:, None] * stride_dom + h * stride_doh + offs_d[None, :],
+        mask=mask_2d,
+        other=0.0,
+    ).to(tl.float32)
     delta = tl.sum(o * do, axis=1)
     tl.store(delta_ptr + b * stride_lb + h * stride_lh + offs_m64, delta, mask=m_mask)
 
     if WRITE_DSINK:
         lse_log2 = tl.load(lse_ptr + b * stride_lb + h * stride_lh + offs_m64, mask=m_mask, other=0.0)
-        sink = tl.load(sink_ptr + b * stride_sb + h * stride_sh + offs_m64 * stride_sm, mask=m_mask, other=0.0).to(tl.float32)
+        sink = tl.load(sink_ptr + b * stride_sb + h * stride_sh + offs_m64 * stride_sm, mask=m_mask, other=0.0).to(
+            tl.float32
+        )
         dsink = -tl.math.exp2(sink * _LOG2E - lse_log2) * delta
         tl.store(
             dsink_ptr + b * stride_dsb + h * stride_dsh + offs_m64 * stride_dsm,
@@ -313,8 +331,12 @@ def _bwd_dq_dpb_kernel(
         offs_n = k_curr + tl.arange(0, BLOCK_N)
         offs_n64 = offs_n.to(tl.int64)
         n_mask = offs_n < Q
-        k = tl.load(k_base + offs_n64[:, None] * stride_kn + offs_d[None, :], mask=n_mask[:, None] & d_mask[None, :], other=0.0)
-        v = tl.load(v_base + offs_n64[:, None] * stride_vn + offs_d[None, :], mask=n_mask[:, None] & d_mask[None, :], other=0.0)
+        k = tl.load(
+            k_base + offs_n64[:, None] * stride_kn + offs_d[None, :], mask=n_mask[:, None] & d_mask[None, :], other=0.0
+        )
+        v = tl.load(
+            v_base + offs_n64[:, None] * stride_vn + offs_d[None, :], mask=n_mask[:, None] & d_mask[None, :], other=0.0
+        )
         qk = tl.dot(q, tl.trans(k)) * sm_scale_log2
 
         dist = offs_m[:, None] - offs_n[None, :]
@@ -340,7 +362,11 @@ def _bwd_dq_dpb_kernel(
 
     if WRITE_DQ:
         dq = (dq * sm_scale).to(dq_ptr.dtype.element_ty)
-        tl.store(dq_ptr + b * stride_dqb + h * stride_dqh + offs_m64[:, None] * stride_dqm + offs_d[None, :], dq, mask=qm_mask)
+        tl.store(
+            dq_ptr + b * stride_dqb + h * stride_dqh + offs_m64[:, None] * stride_dqm + offs_d[None, :],
+            dq,
+            mask=qm_mask,
+        )
 
 
 @triton.autotune(configs=_BWD_CONFIGS, key=["HEAD_DIM", "IS_SLIDING"])
@@ -407,8 +433,16 @@ def _bwd_dkdv_kernel(
     d_mask = offs_d < HEAD_DIM
     kn_mask = n_mask[:, None] & d_mask[None, :]
 
-    k = tl.load(k_ptr + b * stride_kb + kv_h * stride_kh + offs_n64[:, None] * stride_kn + offs_d[None, :], mask=kn_mask, other=0.0)
-    v = tl.load(v_ptr + b * stride_vb + kv_h * stride_vh + offs_n64[:, None] * stride_vn + offs_d[None, :], mask=kn_mask, other=0.0)
+    k = tl.load(
+        k_ptr + b * stride_kb + kv_h * stride_kh + offs_n64[:, None] * stride_kn + offs_d[None, :],
+        mask=kn_mask,
+        other=0.0,
+    )
+    v = tl.load(
+        v_ptr + b * stride_vb + kv_h * stride_vh + offs_n64[:, None] * stride_vn + offs_d[None, :],
+        mask=kn_mask,
+        other=0.0,
+    )
     dk = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
     dv = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
 
@@ -481,10 +515,18 @@ def _bwd_dkdv_kernel(
 
     if WRITE_DK:
         dk = (dk * sm_scale).to(dk_ptr.dtype.element_ty)
-        tl.store(dk_ptr + b * stride_dkb + kv_h * stride_dkh + offs_n64[:, None] * stride_dkn + offs_d[None, :], dk, mask=kn_mask)
+        tl.store(
+            dk_ptr + b * stride_dkb + kv_h * stride_dkh + offs_n64[:, None] * stride_dkn + offs_d[None, :],
+            dk,
+            mask=kn_mask,
+        )
     if WRITE_DV:
         dv = dv.to(dv_ptr.dtype.element_ty)
-        tl.store(dv_ptr + b * stride_dvb + kv_h * stride_dvh + offs_n64[:, None] * stride_dvn + offs_d[None, :], dv, mask=kn_mask)
+        tl.store(
+            dv_ptr + b * stride_dvb + kv_h * stride_dvh + offs_n64[:, None] * stride_dvn + offs_d[None, :],
+            dv,
+            mask=kn_mask,
+        )
 
 
 class _Inkling2FlashAttentionFn(torch.autograd.Function):
@@ -758,6 +800,8 @@ def supports_inkling2_triton_attention(
         return False
     head_dim = query.shape[-1]
     if head_dim < 16 or head_dim > 128:
+        return False
+    if query.shape[2] != key.shape[2] or key.shape[2] != value.shape[2]:
         return False
     if query.shape[1] % key.shape[1] != 0 or position_bias.shape[-1] < 1:
         return False

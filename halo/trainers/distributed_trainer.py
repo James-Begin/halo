@@ -655,11 +655,18 @@ class DistributedTrainerMixin(
         )
         input_ids = inputs.get("input_ids") if isinstance(inputs, dict) and not has_vision else None
         step_tokens = int(input_ids.numel()) if isinstance(input_ids, torch.Tensor) else 0
+        step_seq_len = (
+            int(input_ids.shape[-1]) if isinstance(input_ids, torch.Tensor) and input_ids.ndim >= 2 else step_tokens
+        )
         # Inputs still sit on CPU until super().training_step() calls _prepare_inputs(); read device off the model.
         step_device = next((p.device for p in model.parameters()), torch.device("cpu"))
         try:
             with self._selective_gc.step(
-                self.state.global_step, step_tokens, step_device, sync_gradients=sync_gradients
+                self.state.global_step,
+                step_tokens,
+                step_device,
+                sync_gradients=sync_gradients,
+                seq_len=step_seq_len,
             ):
                 loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:

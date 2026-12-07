@@ -65,10 +65,10 @@ class _WarmupCall(NamedTuple):
 
 
 def _has_doc_split(position_ids: torch.Tensor) -> bool:
-    """Whether any row in ``position_ids`` resets to position 0 after token 0, cached per forward tensor."""
+    """Whether any row in ``position_ids`` has a non-contiguous position jump, cached per forward tensor."""
     split = getattr(position_ids, _DOC_SPLIT_ATTR, None)
     if split is None:
-        split = bool(position_ids.shape[-1] > 1 and (position_ids[..., 1:] == 0).any().item())
+        split = bool(position_ids.shape[-1] > 1 and (position_ids[..., 1:] != position_ids[..., :-1] + 1).any().item())
         setattr(position_ids, _DOC_SPLIT_ATTR, split)
     return split
 

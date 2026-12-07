@@ -105,14 +105,10 @@ class _FusedFrozenBaseLoRADropout(torch.autograd.Function):
         return dx_base, dx_drop, None, None, d_lora_a, d_lora_b, None
 
 
-def _can_use_fused_lora(layer: PeftLoraLinear, x: torch.Tensor, kwargs: dict) -> tuple[str, nn.Linear, nn.Linear] | None:
-    if (
-        kwargs
-        or not x.is_cuda
-        or layer.disable_adapters
-        or layer.merged
-        or len(layer.active_adapters) != 1
-    ):
+def _can_use_fused_lora(
+    layer: PeftLoraLinear, x: torch.Tensor, kwargs: dict
+) -> tuple[str, nn.Linear, nn.Linear] | None:
+    if kwargs or not x.is_cuda or layer.disable_adapters or layer.merged or len(layer.active_adapters) != 1:
         return None
     base = layer.base_layer
     if type(base) is not nn.Linear or base.weight.requires_grad or (base.bias is not None and base.bias.requires_grad):
