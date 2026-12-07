@@ -418,7 +418,9 @@ class _ChunkedFusedHeadCE(torch.autograd.Function):
                 grad_logits_c = None
             loss_sum.add_(loss_c.detach())
             if acc_c is not None:
-                correct_sum.add_(acc_c.detach().float().sum() if acc_c.ndim > 0 else acc_c.detach().float() * (end - start))
+                correct_sum.add_(
+                    acc_c.detach().float().sum() if acc_c.ndim > 0 else acc_c.detach().float() * (end - start)
+                )
             if grad_logits_c is not None:
                 if need_dx:
                     if dx.dtype == grad_logits_c.dtype:
@@ -446,9 +448,9 @@ class _ChunkedFusedHeadCE(torch.autograd.Function):
     def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor | None):
         dx, dw, db = ctx.saved_tensors
         g = grad_loss.detach()
-        out_dx = dx.mul_(g.to(dx.dtype)) if dx is not None else None
-        out_dw = dw.mul_(g.to(dw.dtype)) if dw is not None else None
-        out_db = db.mul_(g.to(db.dtype)) if db is not None else None
+        out_dx = dx * g.to(dx.dtype) if dx is not None else None
+        out_dw = dw * g.to(dw.dtype) if dw is not None else None
+        out_db = db * g.to(db.dtype) if db is not None else None
         return out_dx, out_dw, out_db, None, None, None, None, None
 
 

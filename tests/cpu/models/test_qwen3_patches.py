@@ -1,4 +1,4 @@
-"""Unit tests for dense Qwen3 CUDA forward patches: upstream CPU fallback, idempotency, and Liger preservation."""
+"""Unit tests for dense Qwen3 CUDA forward patches: upstream CPU fallback, idempotency, and Liger cooperation."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import transformers.models.qwen3.modeling_qwen3 as qwen3_modeling
+from liger_kernel.transformers.swiglu import LigerSwiGLUMLP
 
 from halo.models.families import qwen3 as qwen3_patch
 
@@ -24,12 +25,27 @@ def test_apply_qwen3_patches_preserves_existing_liger_overrides():
     with (
         patch.object(qwen3_modeling.Qwen3RMSNorm, "forward", fake_rms_forward),
         patch.object(qwen3_modeling.Qwen3MLP, "forward", fake_mlp_forward),
+        patch.object(LigerSwiGLUMLP, "forward", qwen3_patch._UPSTREAM_LIGER_SWIGLU_FORWARD),
         patch.object(qwen3_modeling, "apply_rotary_pos_emb", fake_rope),
+        patch.object(qwen3_modeling.Qwen3DecoderLayer, "forward", qwen3_modeling.Qwen3DecoderLayer.forward),
     ):
         qwen3_patch.apply_qwen3_patches()
         assert qwen3_modeling.Qwen3RMSNorm.forward is fake_rms_forward
         assert qwen3_modeling.Qwen3MLP.forward is fake_mlp_forward
+        assert LigerSwiGLUMLP.forward is qwen3_patch._liger_swiglu_forward
         assert qwen3_modeling.apply_rotary_pos_emb is fake_rope
+        assert getattr(qwen3_modeling.Qwen3DecoderLayer, "_halo_supports_attn_only_gc", False) is True
+
+
+def test_apply_qwen3_patches_hooks_liger_swiglu_even_before_liger_runs():
+    with (
+        patch.object(LigerSwiGLUMLP, "forward", qwen3_patch._UPSTREAM_LIGER_SWIGLU_FORWARD),
+        patch.object(qwen3_modeling.Qwen3RMSNorm, "forward", lambda self, x: x),
+        patch.object(qwen3_modeling, "apply_rotary_pos_emb", lambda q, k, cos, sin, **kw: (q, k)),
+        patch.object(qwen3_modeling.Qwen3DecoderLayer, "forward", qwen3_modeling.Qwen3DecoderLayer.forward),
+    ):
+        qwen3_patch.apply_qwen3_patches()
+        assert LigerSwiGLUMLP.forward is qwen3_patch._liger_swiglu_forward
 
 
 def test_qwen3_mlp_patch_falls_back_to_upstream_on_cpu():

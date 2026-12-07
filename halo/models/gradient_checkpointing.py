@@ -16,7 +16,15 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.models.selective_gc import active_selective_gc
+from halo.models.selective_gc import (
+    _try_record_cuda_event,
+    active_attn_checkpoint_func,
+    active_mlp_calibration,
+    active_mlp_checkpoint_func,
+    active_selective_gc,
+    clear_attn_checkpoint_scope,
+    clear_mlp_checkpoint_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +260,88 @@ def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple
     )
 
 
+def run_mlp_with_selective_gc(
+    module: nn.Module, x: torch.Tensor, impl: Callable[[nn.Module, torch.Tensor], torch.Tensor]
+) -> torch.Tensor:
+    """Run an MLP forward under sub-layer selective GC: measure saved bytes and recompute time during backward
+    calibration, or checkpoint only the MLP when the enclosing decoder layer selected ``mlp_only``."""
+    cal = active_mlp_calibration()
+    if cal is not None and in_backward_pass():
+        controller, call_idx, device = cal
+        if device.type == "cuda":
+            mem_before = torch.cuda.memory_allocated(device)
+            start_ev = _try_record_cuda_event(device)
+            returned = False
+            try:
+                out = impl(module, x)
+                returned = True
+                return out
+            finally:
+                end_ev = _try_record_cuda_event(device)
+                controller.record_mlp_recompute_events(call_idx, start_ev, end_ev)
+                mem_after = torch.cuda.memory_allocated(device)
+                delta = max(0, mem_after - mem_before)
+                if returned:
+                    # Output stays live past the MLP (e.g. post-FFN norm or reentrant GC), so keep its bytes
+                    # attributed to the uncheckpointed attention+norms budget.
+                    delta = max(0, delta - x.numel() * x.element_size())
+                controller.record_mlp_recompute_bytes(call_idx, delta)
+        return impl(module, x)
+
+    mlp_gc = active_mlp_checkpoint_func()
+    if mlp_gc is not None and module.training and torch.is_grad_enabled() and not in_backward_pass():
+        if (
+            not x.requires_grad
+            and not _declares_non_reentrant(mlp_gc)
+            and any(param.requires_grad for param in module.parameters())
+        ):
+            x = x.detach().requires_grad_()
+
+        def _run(inp: torch.Tensor) -> torch.Tensor:
+            return impl(module, inp)
+
+        with clear_mlp_checkpoint_scope():
+            return mlp_gc(_run, x)
+    return impl(module, x)
+
+
+def run_attn_block_with_selective_gc(
+    layer: nn.Module, x: torch.Tensor, run_block: Callable[[torch.Tensor], torch.Tensor]
+) -> torch.Tensor:
+    """Run an attention sub-block under sub-layer selective GC: measure its saved bytes during backward calibration so
+    ``attn_only`` budgets every norm/residual outside attention accurately, or checkpoint only attention when active."""
+    cal = active_mlp_calibration()
+    if cal is not None and in_backward_pass():
+        controller, call_idx, device = cal
+        if device.type == "cuda":
+            mem_before = torch.cuda.memory_allocated(device)
+            returned = False
+            try:
+                out = run_block(x)
+                returned = True
+                return out
+            finally:
+                mem_after = torch.cuda.memory_allocated(device)
+                delta = max(0, mem_after - mem_before)
+                if returned:
+                    # The attention block output stays live for the uncheckpointed norms + MLP path.
+                    delta = max(0, delta - x.numel() * x.element_size())
+                controller.record_attn_recompute_bytes(call_idx, delta)
+        return run_block(x)
+
+    attn_gc = active_attn_checkpoint_func()
+    if attn_gc is not None and layer.training and torch.is_grad_enabled() and not in_backward_pass():
+        if (
+            not x.requires_grad
+            and not _declares_non_reentrant(attn_gc)
+            and any(param.requires_grad for param in layer.parameters())
+        ):
+            x = x.detach().requires_grad_()
+        with clear_attn_checkpoint_scope():
+            return attn_gc(run_block, x)
+    return run_block(x)
+
+
 _stock_layer_call = GradientCheckpointingLayer.__call__
 
 
@@ -261,18 +351,41 @@ def _call_with_gradient_carrying_input(self, *args, **kwargs):
         controller = active_selective_gc()
         if controller is not None and controller.mode != "idle" and not in_backward_pass():
             call_idx = controller.next_call_index()
-            if controller.should_skip_call(call_idx):
+            tier = controller.layer_tier(call_idx)
+            if tier == "full_unckpt":
                 self.gradient_checkpointing = False
                 try:
                     return _stock_layer_call(self, *args, **kwargs)
                 finally:
                     self.gradient_checkpointing = True
+            if tier == "mlp_only":
+                orig_gc_func = getattr(self, "_gradient_checkpointing_func", None)
+                if orig_gc_func is not None:
+                    self.gradient_checkpointing = False
+                    try:
+                        with controller.mlp_checkpoint_scope(orig_gc_func):
+                            return _stock_layer_call(self, *args, **kwargs)
+                    finally:
+                        self.gradient_checkpointing = True
+            if tier == "attn_only":
+                orig_gc_func = getattr(self, "_gradient_checkpointing_func", None)
+                if orig_gc_func is not None:
+                    self.gradient_checkpointing = False
+                    try:
+                        with controller.attn_checkpoint_scope(orig_gc_func):
+                            return _stock_layer_call(self, *args, **kwargs)
+                    finally:
+                        self.gradient_checkpointing = True
             if controller.mode == "calibrate":
                 orig_gc_func = getattr(self, "_gradient_checkpointing_func", None)
                 args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
                 if orig_gc_func is not None:
                     self._gradient_checkpointing_func = controller.wrap_for_calibration(
-                        orig_gc_func, call_idx, in_backward_pass, controller._device
+                        orig_gc_func,
+                        call_idx,
+                        in_backward_pass,
+                        controller._device,
+                        supports_attn_only=bool(getattr(self, "_halo_supports_attn_only_gc", False)),
                     )
                     try:
                         return _stock_layer_call(self, *args, **kwargs)
