@@ -1,5 +1,6 @@
 """Fused frozen-base PEFT LoRA linear forward and backward using cuBLAS ``addmm_`` epilogue fusion to eliminate the
-full-width ``lora_B`` temporary tensor, elementwise scaling multiply, and residual add in both directions."""
+full-width ``lora_B`` temporary tensor, fp32 activation copies under bf16/fp16 autocast, elementwise scaling multiply,
+and residual add in both directions."""
 
 from __future__ import annotations
 
@@ -24,9 +25,13 @@ def _as_2d(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.reshape(-1, tensor.shape[-1])
 
 
+def _cast_to(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    return tensor if tensor.dtype == dtype else tensor.to(dtype)
+
+
 class _FusedFrozenBaseLoRA(torch.autograd.Function):
     """Frozen-base LoRA linear with ``dropout=0``: fuses ``base + scaling * (x @ A.T @ B.T)`` via ``addmm_`` and
-    fuses ``dx_base + dx_lora`` into one ``addmm_`` in backward."""
+    fuses ``dx_base + dx_lora`` into one ``addmm_`` in backward, supporting fp32 adapters over bf16/fp16 activations."""
 
     @staticmethod
     def forward(
@@ -40,9 +45,12 @@ class _FusedFrozenBaseLoRA(torch.autograd.Function):
     ) -> torch.Tensor:
         shape = x.shape
         x2d = _as_2d(x)
+        dtype = x2d.dtype
+        a_w = _cast_to(lora_a_w, dtype)
+        b_w = _cast_to(lora_b_w, dtype)
         out = F.linear(x2d, base_w, base_b)
-        h = torch.mm(x2d, lora_a_w.t())
-        out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling)
+        h = torch.mm(x2d, a_w.t())
+        out.addmm_(h, b_w.t(), beta=1.0, alpha=scaling)
         ctx.save_for_backward(x2d, h, base_w, lora_a_w, lora_b_w)
         ctx.scaling = scaling
         ctx.shape = shape
@@ -52,15 +60,18 @@ class _FusedFrozenBaseLoRA(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         x2d, h, base_w, lora_a_w, lora_b_w = ctx.saved_tensors
         scaling = ctx.scaling
-        dy2d = _as_2d(grad_out)
-        dh = torch.mm(dy2d, lora_b_w)
+        dtype = base_w.dtype
+        dy2d = _cast_to(_as_2d(grad_out), dtype)
+        a_w = _cast_to(lora_a_w, dtype)
+        b_w = _cast_to(lora_b_w, dtype)
+        dh = torch.mm(dy2d, b_w)
         dh.mul_(scaling)
-        d_lora_b = torch.mm(dy2d.t(), h * scaling) if ctx.needs_input_grad[4] else None
-        d_lora_a = torch.mm(dh.t(), x2d) if ctx.needs_input_grad[3] else None
+        d_lora_b = _cast_to(torch.mm(dy2d.t(), h * scaling), lora_b_w.dtype) if ctx.needs_input_grad[4] else None
+        d_lora_a = _cast_to(torch.mm(dh.t(), x2d), lora_a_w.dtype) if ctx.needs_input_grad[3] else None
         dx = None
         if ctx.needs_input_grad[0]:
             dx = torch.mm(dy2d, base_w)
-            dx.addmm_(dh, lora_a_w)
+            dx.addmm_(dh, a_w)
             dx = dx.view(ctx.shape)
         return dx, None, None, d_lora_a, d_lora_b, None
 
@@ -83,9 +94,12 @@ class _FusedFrozenBaseLoRADropout(torch.autograd.Function):
         shape = x.shape
         x2d = _as_2d(x)
         x_drop2d = _as_2d(x_drop)
+        dtype = x2d.dtype
+        a_w = _cast_to(lora_a_w, dtype)
+        b_w = _cast_to(lora_b_w, dtype)
         out = F.linear(x2d, base_w, base_b)
-        h = torch.mm(x_drop2d, lora_a_w.t())
-        out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling)
+        h = torch.mm(x_drop2d, a_w.t())
+        out.addmm_(h, b_w.t(), beta=1.0, alpha=scaling)
         ctx.save_for_backward(x_drop2d, h, base_w, lora_a_w, lora_b_w)
         ctx.scaling = scaling
         ctx.shape = shape
@@ -95,13 +109,16 @@ class _FusedFrozenBaseLoRADropout(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         x_drop2d, h, base_w, lora_a_w, lora_b_w = ctx.saved_tensors
         scaling = ctx.scaling
-        dy2d = _as_2d(grad_out)
-        dh = torch.mm(dy2d, lora_b_w)
+        dtype = base_w.dtype
+        dy2d = _cast_to(_as_2d(grad_out), dtype)
+        a_w = _cast_to(lora_a_w, dtype)
+        b_w = _cast_to(lora_b_w, dtype)
+        dh = torch.mm(dy2d, b_w)
         dh.mul_(scaling)
-        d_lora_b = torch.mm(dy2d.t(), h * scaling) if ctx.needs_input_grad[5] else None
-        d_lora_a = torch.mm(dh.t(), x_drop2d) if ctx.needs_input_grad[4] else None
+        d_lora_b = _cast_to(torch.mm(dy2d.t(), h * scaling), lora_b_w.dtype) if ctx.needs_input_grad[5] else None
+        d_lora_a = _cast_to(torch.mm(dh.t(), x_drop2d), lora_a_w.dtype) if ctx.needs_input_grad[4] else None
         dx_base = torch.mm(dy2d, base_w).view(ctx.shape) if ctx.needs_input_grad[0] else None
-        dx_drop = torch.mm(dh, lora_a_w).view(ctx.shape) if ctx.needs_input_grad[1] else None
+        dx_drop = torch.mm(dh, a_w).view(ctx.shape) if ctx.needs_input_grad[1] else None
         return dx_base, dx_drop, None, None, d_lora_a, d_lora_b, None
 
 
@@ -114,6 +131,8 @@ def _can_use_fused_lora(
     if type(base) is not nn.Linear or base.weight.requires_grad or (base.bias is not None and base.bias.requires_grad):
         return None
     if type(base.weight.data) is not torch.Tensor or hasattr(base, "_fsdp_state"):
+        return None
+    if base.bias is not None and (type(base.bias.data) is not torch.Tensor or base.bias.dtype != x.dtype):
         return None
     adapter = layer.active_adapters[0]
     if adapter not in layer.lora_A or layer.use_dora.get(adapter, False):
@@ -129,7 +148,11 @@ def _can_use_fused_lora(
         or type(lora_b.weight.data) is not torch.Tensor
     ):
         return None
-    if x.dtype != base.weight.dtype or x.dtype != lora_a.weight.dtype or x.dtype != lora_b.weight.dtype:
+    if (
+        x.dtype != base.weight.dtype
+        or lora_a.weight.dtype not in (x.dtype, torch.float32)
+        or lora_b.weight.dtype not in (x.dtype, torch.float32)
+    ):
         return None
     return adapter, lora_a, lora_b
 
