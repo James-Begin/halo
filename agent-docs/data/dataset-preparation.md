@@ -303,7 +303,9 @@ Under `HALO_RAW_TEXT_GIGATOKEN` the best-fit decreasing packer (`halo/data/pipel
 gather in `csrc/document_packing.c` instead of 1.4 ms of Python per 1,000 documents, and keeps the Python path where no
 compiler exists. Both C files build through `LaunchLibrary` (`halo/kernels/launch_library.py`): the compiler runs in the
 background from import into a fresh temporary directory and the library loads on first use, so no launch reuses
-another's library.
+another's library. Where that directory sits on a `noexec` mount, such as the tmpfs `/tmp` of
+`docker run --read-only --tmpfs /tmp`, the library maps from a memory file; a host that maps neither keeps the Python
+paths and logs a warning.
 
 Best-fit decreasing packing copies token spans after ordering and truncation, then adds EOS where it
 fits. Only the packed rows pass through scratch, and when they fit in one output shard the artifact reuses that
