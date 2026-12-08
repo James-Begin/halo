@@ -28,21 +28,26 @@ track: "opt-hf"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fuse Qwen3 LoRA, norms, head cross-entropy, and AdamW with selective checkpointing"
+title: "Accelerate HF stack in Halo: fused Qwen3/PEFT/Liger GPU SFT with sub-layer GC plus C BPE and streaming Parquet CPU prep"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Speeds up Qwen3-4B LoRA SFT on Hopper GPUs while matching base 71fadc48 losses, gradient norms, and micro-batch
-  digests across all 12 reference points: (1) fused CUDA forward patches for dense Qwen3 when Liger is disabled
-  (halo/models/families/qwen3.py) using in-place LigerRMSNormFunction, fused GLU MLP, and fused Liger RoPE;
-  (2) memory-aware selective gradient checkpointing (halo/models/selective_gc.py) with non-reentrant try/finally
-  calibration that skips checkpointing on the largest safe suffix of decoder layers; (3) fused frozen-base PEFT
-  LoRA via cuBLAS addmm_ epilogues (halo/kernels/fused_lora.py); (4) big-chunk fused linear cross-entropy over
-  supervised tokens without full logit materialization (halo/model_loading/liger/cross_entropy.py); and
-  (5) multi-tensor AdamWBF16 launches on Hopper sm_90 with deferred gradient clipping.
+  End-to-end optimization of the Hugging Face library stack in Halo (transformers, peft, accelerate, tokenizers,
+  and datasets) on a single clean branch, verified across both 1x H200 SFT and 16-CPU data-processing/tokenization
+  reference rows against base 71fadc48: (1) dense Qwen3 CUDA patches in halo/models/families/qwen3.py with safe
+  Liger interoperability, dtype guards, and upstream CPU RoPE fallback; (2) coalesced 4-lane Philox4x-7r fused
+  frozen-base PEFT LoRA and 1-pass recompute-GLU down-projection backward (halo/kernels/fused_lora.py,
+  halo/kernels/fused_glu.py) cutting MLP saved activation memory in half; (3) exact-attn_bytes bidirectional
+  3-tier sub-layer selective checkpointing (halo/models/selective_gc.py, halo/models/gradient_checkpointing.py)
+  with variable seq_len and gradient_accumulation guards; (4) big-chunk fused linear cross-entropy over supervised
+  tokens (halo/model_loading/liger/cross_entropy.py) and Hopper sm_90 multi-tensor AdamWBF16 with deferred
+  gradient clipping; and (5) hardened C byte-level BPE tokenizer, C best-fit-decreasing document packer, and
+  streaming Parquet page reader (halo/model_loading/csrc/byte_level_bpe.c, halo/data/pipeline/csrc/document_packing.c,
+  halo/data/preprocessed/parquet_text.py) delivering 42.63x data-processing and 12.62x tokenization speedups with
+  bit-identical token IDs and batch digests.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -80,31 +85,31 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 9523.6
-  value: 13029.8
+  baseline: 9340.2
+  value: 13296.9
   conditions: 'reference row qwen3-4b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up
-    launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 1.3682 (+36.82%):
+    launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 1.4236 (+42.36%):
     the geometric mean of the speedups of the 12 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
-    GiB, base/head: seq 1k, batch 1 9.3/14.4; seq 1k, largest batch that fits (32) 42.1/116.3; seq 2k, batch 1 10.4/20.5;
-    seq 2k, largest batch that fits (32) 75.8/117.8; seq 4k, batch 1 12.5/32.5; seq 4k, largest batch that fits (16) 75.8/117.8;
-    seq 8k, batch 1 16.7/54.6; seq 8k, largest batch that fits (8) 75.8/117.8; seq 16k, batch 1 25.2/99.0; seq 16k, largest
-    batch that fits (4) 75.8/117.8; seq 32k, batch 1 42.1/116.4; seq 32k, largest batch that fits (2) 75.8/117.8. Median seconds
-    from launch to the end of step 1, base/head: seq 1k, batch 1 25.2/25.7; seq 1k, largest batch that fits (32) 27.2/27.2;
-    seq 2k, batch 1 25.2/25.7; seq 2k, largest batch that fits (32) 29.2/29.0; seq 4k, batch 1 25.4/25.6; seq 4k, largest
-    batch that fits (16) 29.4/29.1; seq 8k, batch 1 25.2/25.3; seq 8k, largest batch that fits (8) 29.8/29.4; seq 16k, batch
-    1 25.9/26.1; seq 16k, largest batch that fits (4) 30.9/30.8; seq 32k, batch 1 29.6/29.5; seq 32k, largest batch that fits
-    (2) 33.7/33.5. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 26.7/26.7; seq
-    1k, largest batch that fits (32) 35.5/34.0; seq 2k, batch 1 26.6/26.8; seq 2k, largest batch that fits (32) 46.0/43.5;
-    seq 4k, batch 1 26.9/26.8; seq 4k, largest batch that fits (16) 47.3/44.7; seq 8k, batch 1 27.9/27.6; seq 8k, largest
-    batch that fits (8) 49.9/47.2; seq 16k, batch 1 32.2/31.1; seq 16k, largest batch that fits (4) 55.5/53.0; seq 32k, batch
-    1 46.6/44.1; seq 32k, largest batch that fits (2) 67.4/64.3. Step-1 gradient norm, the base''s median and range and the
+    GiB, base/head: seq 1k, batch 1 9.3/14.4; seq 1k, largest batch that fits (32) 42.1/111.2; seq 2k, batch 1 10.4/19.8;
+    seq 2k, largest batch that fits (32) 75.8/115.3; seq 4k, batch 1 12.5/26.8; seq 4k, largest batch that fits (16) 75.8/115.3;
+    seq 8k, batch 1 16.7/35.5; seq 8k, largest batch that fits (8) 75.8/115.3; seq 16k, batch 1 25.2/60.8; seq 16k, largest
+    batch that fits (4) 75.8/115.7; seq 32k, batch 1 42.1/111.2; seq 32k, largest batch that fits (2) 75.8/115.7. Median seconds
+    from launch to the end of step 1, base/head: seq 1k, batch 1 37.1/39.8; seq 1k, largest batch that fits (32) 40.9/43.7;
+    seq 2k, batch 1 38.9/41.3; seq 2k, largest batch that fits (32) 47.4/46.6; seq 4k, batch 1 39.9/39.9; seq 4k, largest
+    batch that fits (16) 45.6/44.2; seq 8k, batch 1 36.1/37.4; seq 8k, largest batch that fits (8) 44.8/45.2; seq 16k, batch
+    1 40.7/41.1; seq 16k, largest batch that fits (4) 45.4/45.4; seq 32k, batch 1 45.8/46.9; seq 32k, largest batch that fits
+    (2) 50.2/45.5. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 39.0/41.2; seq
+    1k, largest batch that fits (32) 49.0/50.3; seq 2k, batch 1 40.6/42.8; seq 2k, largest batch that fits (32) 63.8/60.2;
+    seq 4k, batch 1 41.6/41.3; seq 4k, largest batch that fits (16) 63.2/58.8; seq 8k, batch 1 38.8/39.9; seq 8k, largest
+    batch that fits (8) 64.7/62.1; seq 16k, batch 1 47.0/46.3; seq 16k, largest batch that fits (4) 69.9/66.3; seq 32k, batch
+    1 62.7/60.5; seq 32k, largest batch that fits (2) 83.6/75.0. Step-1 gradient norm, the base''s median and range and the
     head''s median, printed and not judged: seq 1k, batch 1 7.7 (7.7 to 7.7)/7.7; seq 1k, largest batch that fits (32) 4.4
-    (4.4 to 4.4)/4.4; seq 2k, batch 1 6.3 (6.3 to 6.3)/6.3; seq 2k, largest batch that fits (32) 4.2 (4.2 to 4.2)/4.2; seq
-    4k, batch 1 4.0 (4.0 to 4.0)/3.9; seq 4k, largest batch that fits (16) 3.8 (3.8 to 3.8)/3.8; seq 8k, batch 1 3.0 (3.0
-    to 3.0)/3.0; seq 8k, largest batch that fits (8) 3.5 (3.5 to 3.5)/3.5; seq 16k, batch 1 2.9 (2.9 to 2.9)/2.9; seq 16k,
-    largest batch that fits (4) 3.6 (3.6 to 3.6)/3.6; seq 32k, batch 1 3.0 (3.0 to 3.0)/2.9; seq 32k, largest batch that fits
-    (2) 4.7 (4.7 to 4.7)/4.7. The update record, printed and not judged: the fewest parameters an optimizer step ran over
+    (4.4 to 4.4)/4.4; seq 2k, batch 1 6.3 (6.3 to 6.3)/6.3; seq 2k, largest batch that fits (32) 4.2 (4.2 to 4.2)/4.1; seq
+    4k, batch 1 4.0 (4.0 to 4.0)/4.2; seq 4k, largest batch that fits (16) 3.8 (3.8 to 3.8)/3.8; seq 8k, batch 1 3.0 (3.0
+    to 3.0)/3.2; seq 8k, largest batch that fits (8) 3.5 (3.5 to 3.5)/3.5; seq 16k, batch 1 2.9 (2.9 to 2.9)/3.0; seq 16k,
+    largest batch that fits (4) 3.6 (3.6 to 3.6)/3.6; seq 32k, batch 1 3.0 (3.0 to 3.0)/3.0; seq 32k, largest batch that fits
+    (2) 4.7 (4.7 to 4.8)/3.5. The update record, printed and not judged: the fewest parameters an optimizer step ran over
     while they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq
     1k, batch 1 504/504, as the first base repeat; seq 1k, largest batch that fits (32) 504/504, as the first base repeat;
     seq 2k, batch 1 504/504, as the first base repeat; seq 2k, largest batch that fits (32) 504/504, as the first base repeat;
@@ -114,41 +119,41 @@ result:
     seq 32k, batch 1 504/504, as the first base repeat; seq 32k, largest batch that fits (2) 504/504, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 2706.2
-    value: 5128.1
+    baseline: 2345.9
+    value: 4291.2
   - label: seq 1k, largest batch that fits (32)
-    baseline: 15822.1
-    value: 20904.9
+    baseline: 16036.3
+    value: 24680.0
   - label: seq 2k, batch 1
-    baseline: 5391.2
-    value: 10166.4
+    baseline: 4624.2
+    value: 7960.7
   - label: seq 2k, largest batch that fits (32)
-    baseline: 15554.3
-    value: 18439.3
+    baseline: 15879.4
+    value: 20547.8
   - label: seq 4k, batch 1
-    baseline: 10591.5
-    value: 17996.0
+    baseline: 10230.5
+    value: 17097.0
   - label: seq 4k, largest batch that fits (16)
-    baseline: 14563.4
-    value: 17157.2
+    baseline: 14811.1
+    value: 18763.1
   - label: seq 8k, batch 1
-    baseline: 12025.7
-    value: 17808.4
+    baseline: 11956.9
+    value: 17680.0
   - label: seq 8k, largest batch that fits (8)
-    baseline: 12946.4
-    value: 15053.7
+    baseline: 13131.3
+    value: 16150.5
   - label: seq 16k, batch 1
-    baseline: 10328.3
-    value: 14770.0
+    baseline: 10374.5
+    value: 14786.8
   - label: seq 16k, largest batch that fits (4)
-    baseline: 10553.0
-    value: 12068.5
+    baseline: 10687.8
+    value: 12871.1
   - label: seq 32k, batch 1
-    baseline: 7658.6
-    value: 9323.7
+    baseline: 7744.1
+    value: 10710.3
   - label: seq 32k, largest batch that fits (2)
-    baseline: 7734.5
-    value: 8661.9
+    baseline: 7812.2
+    value: 9444.5
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -189,7 +194,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal Sandboxes ran the official clean-HEAD 3-repeat H200 SFT benchmark (100 steps x 12 points), both 3-repeat 16-CPU data-processing and tokenization benchmarks, kernel microbenchmarks, and non-Gloo CPU pytest sweeps on public.ecr.aws/whitecircle/halo:hopper-1.3.0 with Volume v2 caching. HuggingFace Jobs ran earlier H200 previews and multi-rank Gloo CPU pytest suites."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -224,10 +229,10 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/results/result.json"]
+artifacts: ["competition/results/result.json", "competition/results/data-processing-result.json", "competition/results/tokenization-result.json"]
 agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Antigravity", model: "Claude Opus 5.5"}]
-notes: "Measured on 1x NVIDIA H200 (141 GiB) via HuggingFace Jobs using public.ecr.aws/whitecircle/halo:hopper-1.3.0. All 12 of 12 reference points passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 1.3682x, +36.82%, 12/12 points outside noise), with matching step-1 gradient norms and 504/504 optimizer parameter updates."
-limitations: "Dense Qwen3 patches run on CUDA and fall back to upstream modules on CPU or when Liger already replaces them. Memory-aware selective checkpointing uses idle VRAM up to 85% of device memory on runs with headroom and reverts to full checkpointing whenever a batch exceeds the calibrated token count or nears the memory cap."
+notes: "Measured via Modal Sandboxes using public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48 on clean head 85dd480c. GPU SFT (1x NVIDIA H200, qwen3-4b-sft-lora-1gpu): 12/12 points outside noise, all 7 checks passed on every repeat, geometric mean 1.4236x (+42.36%, 9,340.2 -> 13,296.9 tok/s/GPU), peak VRAM 111.2-115.7 GiB on all large points, 504/504 optimizer updates matched. CPU data prep (16 pinned CPUs, same head commit): qwen3-4b-data-processing-cpu16 42.6342x (+4,163.42%, 3,312.9 -> 141,242.9 rows/s) and qwen3-4b-tokenization-cpu16 12.6194x (+1,161.94%, 3.83M -> 48.37M text-tokens/s), all 4 checks passed with bit-identical batch digests."
+limitations: "Dense Qwen3 patches run on CUDA with matching activation/weight dtype and fall back to upstream transformers on CPU or when Liger already replaces the module. Coalesced Philox4x-7r recomputation activates on CUDA above launch-bound element thresholds (16M for linear LoRA, 32M for GLU-down) and falls back to ATen dropout below them. Sub-layer selective checkpointing caps VRAM at 85% of device memory (hard cap 88%, 10% free margin), requires both seq_len and tokens within the calibrated envelope, and updates state only on accelerator.sync_gradients steps. The C BPE tokenizer covers Hugging Face byte-level BPE tokenizers with verified pre-tokenizer and merge-table compatibility and falls back to the stock Rust/HF tokenizer for unsupported regexes or non-BPE models."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
