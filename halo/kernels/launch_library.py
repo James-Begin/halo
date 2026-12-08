@@ -6,6 +6,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -23,9 +24,26 @@ _GENERATE_AND_COMPILE = (
 )
 
 
+def _map_library(path: Path) -> tuple[ctypes.CDLL, int | None]:
+    """The library at ``path`` through ctypes, and the memory file it maps from when ``path`` sits on a ``noexec``
+    mount, such as the tmpfs ``/tmp`` of ``docker run --read-only --tmpfs /tmp``, where the loader refuses to map it.
+    The memory file stays open: the loader hands back an already loaded library whose path matches."""
+    if not os.statvfs(path.parent).f_flag & os.ST_NOEXEC:
+        return ctypes.CDLL(str(path)), None
+    memory = os.memfd_create(path.name)
+    try:
+        with open(memory, "wb", closefd=False) as copy:
+            copy.write(path.read_bytes())
+        return ctypes.CDLL(f"/proc/self/fd/{memory}"), memory
+    except OSError:
+        os.close(memory)
+        raise
+
+
 class LaunchLibrary:
     """``source`` compiling from construction. ``load`` returns it with ``signatures`` (name -> restype, argtypes) set,
-    or ``None`` when no C compiler is on PATH, so the owner keeps its Python path; a failed compile raises."""
+    or ``None`` when no C compiler is on PATH or the host maps no compiled library, so the owner keeps its Python path;
+    a failed compile raises."""
 
     def __init__(
         self,
@@ -38,6 +56,7 @@ class LaunchLibrary:
         self._signatures = signatures
         self._lock = threading.Lock()
         self._library: ctypes.CDLL | None = None
+        self._memory: int | None = None
         self._process: subprocess.Popen | None = None
         self._path: Path | None = None
         compiler = shutil.which("gcc") or shutil.which("cc")
@@ -83,14 +102,18 @@ class LaunchLibrary:
                         raise RuntimeError(
                             f"Compiling {self._source.name} failed ({self._process.returncode}): {errors.decode()[-2000:]}"
                         )
-                    library = ctypes.CDLL(str(self._path))
+                    library, self._memory = _map_library(self._path)
+                except OSError as error:
+                    logger.warning(f"Loading {self._source.name} failed ({error}): its owner keeps its Python path.")
+                    library = None
                 finally:
                     if self._path is not None:
                         shutil.rmtree(self._path.parent, ignore_errors=True)
                     self._process = None
-                for name, (restype, argtypes) in self._signatures.items():
-                    function = getattr(library, name)
-                    function.restype = restype
-                    function.argtypes = argtypes
+                if library is not None:
+                    for name, (restype, argtypes) in self._signatures.items():
+                        function = getattr(library, name)
+                        function.restype = restype
+                        function.argtypes = argtypes
                 self._library = library
             return self._library
