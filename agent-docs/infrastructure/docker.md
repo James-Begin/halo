@@ -213,7 +213,10 @@ DeepEP or the base image.
 `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` and `TRITON_CACHE_DIR` are not baked: Halo points each at
 `$HF_HOME/<subdir>` (else the temp dir) when unset, so one mounted volume keeps every kernel cache
 across `--rm` containers. An unwritable location falls back with a warning; set the variables to keep
-the caches elsewhere. The Triton cache matters: fla's autotuners persist measured configs there
+the caches elsewhere. Where the Triton cache sits on a `noexec` mount, such as the tmpfs `/tmp` of
+`docker run --read-only --tmpfs /tmp` under a read-only `HF_HOME`, a training run loads Triton's compiled
+modules (its driver's utilities and each kernel's launcher) from a memory file
+(`halo/kernels/triton_module_loading.py`). The Triton cache matters: fla's autotuners persist measured configs there
 (`FLA_CACHE_RESULTS` defaults on), and some keys are shape-derived, so an ephemeral cache re-benchmarks
 per sequence length every run.
 
