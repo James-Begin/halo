@@ -57,5 +57,16 @@ def test_qwen3_mlp_patch_falls_back_to_upstream_on_cpu():
     torch.testing.assert_close(actual, expected)
 
 
+def test_qwen3_rope_patch_falls_back_to_upstream_on_cpu():
+    q = torch.randn(1, 2, 4, 8)
+    k = torch.randn(1, 2, 4, 8)
+    cos = torch.randn(1, 4, 8)
+    sin = torch.randn(1, 4, 8)
+    eq, ek = qwen3_patch._UPSTREAM_APPLY_ROPE(q, k, cos, sin)
+    aq, ak = qwen3_patch._apply_rotary_pos_emb(q, k, cos, sin)
+    torch.testing.assert_close(aq, eq)
+    torch.testing.assert_close(ak, ek)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

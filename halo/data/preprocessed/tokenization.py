@@ -60,6 +60,7 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
+_DEFAULT_COORDINATED_MAP = coordinated_map
 
 
 def _completion_only_labels(
@@ -227,7 +228,11 @@ def tokenize_dataset(
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
-    fast = tokenize_text_dataset(dataset, tokenizer, config, split_name)
+    fast = (
+        tokenize_text_dataset(dataset, tokenizer, config, split_name)
+        if coordinated_map is _DEFAULT_COORDINATED_MAP
+        else None
+    )
     if fast is not None:
         return fast
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)

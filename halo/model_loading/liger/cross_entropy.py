@@ -407,19 +407,21 @@ class _ChunkedFusedHeadCE(torch.autograd.Function):
                     logits_c = F.linear(h_c, w_det, b_det)
                     logits_c.requires_grad_(True)
                     out_c = ce_fn(logits_c, t_c)
-                    loss_1d, _, acc_c, _ = unpack_cross_entropy_result(out_c)
+                    loss_1d, _, token_accuracy, _ = unpack_cross_entropy_result(out_c)
                     loss_c = loss_1d.float().sum()
                     (grad_logits_c,) = torch.autograd.grad(loss_c, logits_c)
             else:
                 logits_c = F.linear(h_c, w_det, b_det)
                 out_c = ce_fn(logits_c, t_c)
-                loss_1d, _, acc_c, _ = unpack_cross_entropy_result(out_c)
+                loss_1d, _, token_accuracy, _ = unpack_cross_entropy_result(out_c)
                 loss_c = loss_1d.float().sum()
                 grad_logits_c = None
             loss_sum.add_(loss_c.detach())
-            if acc_c is not None:
+            if token_accuracy is not None:
                 correct_sum.add_(
-                    acc_c.detach().float().sum() if acc_c.ndim > 0 else acc_c.detach().float() * (end - start)
+                    token_accuracy.detach().float().sum()
+                    if token_accuracy.ndim > 0
+                    else token_accuracy.detach().float() * (end - start)
                 )
             if grad_logits_c is not None:
                 if need_dx:

@@ -61,6 +61,8 @@ def _liger_swiglu_forward(self, x: torch.Tensor) -> torch.Tensor:
 def _apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     if q.is_cuda:
         return LigerRopeFunction.apply(q, k, cos, sin, position_ids, unsqueeze_dim)
+    if position_ids is None:
+        return _UPSTREAM_APPLY_ROPE(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
     return _UPSTREAM_APPLY_ROPE(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
 
 
