@@ -28,7 +28,7 @@ track: "opt-inkling"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Fuse Inkling-2-Mini attention, convolutions, and training loop with selective checkpointing"
@@ -83,30 +83,30 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 2437.8
-  value: 5912.1
+  baseline: 2407.0
+  value: 5885.7
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 2.4252 (+142.52%):
+    warm-up launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 2.4452 (+144.52%):
     the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
     on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
-    seq 1k, batch 1 53.6/66.5; seq 1k, largest batch that fits (16) 119.2/120.4; seq 2k, batch 1 58.0/83.7; seq 2k, largest
-    batch that fits (8) 119.2/120.4; seq 4k, batch 1 66.7/116.1; seq 4k, largest batch that fits (5) 136.6/123.1; seq 8k,
-    batch 1 84.2/118.7; seq 8k, largest batch that fits (2) 119.2/120.4; seq 16k, batch 1 119.2/120.4; seq 16k, largest batch
-    that fits (1) 119.2/120.4; seq 32k, batch 1 -/108.9; seq 32k, largest batch that fits (1) -/108.9. Median seconds from
-    launch to the end of step 1, base/head: seq 1k, batch 1 45.8/43.4; seq 1k, largest batch that fits (16) 50.8/45.2; seq
-    2k, batch 1 45.3/46.1; seq 2k, largest batch that fits (8) 51.4/46.3; seq 4k, batch 1 47.0/44.9; seq 4k, largest batch
-    that fits (5) 53.0/47.3; seq 8k, batch 1 48.4/45.1; seq 8k, largest batch that fits (2) 51.1/46.6; seq 16k, batch 1 51.2/47.5;
-    seq 16k, largest batch that fits (1) 51.2/47.5; seq 32k, batch 1 -/51.8; seq 32k, largest batch that fits (1) -/51.8.
-    Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 49.5/45.7; seq 1k, largest
-    batch that fits (16) 75.0/54.0; seq 2k, batch 1 49.0/49.0; seq 2k, largest batch that fits (8) 74.3/55.6; seq 4k, batch
-    1 53.1/47.9; seq 4k, largest batch that fits (5) 81.9/59.0; seq 8k, batch 1 60.3/50.4; seq 8k, largest batch that fits
-    (2) 74.4/56.3; seq 16k, batch 1 76.2/57.7; seq 16k, largest batch that fits (1) 76.2/57.7; seq 32k, batch 1 -/73.1; seq
-    32k, largest batch that fits (1) -/73.1. Step-1 gradient norm, the base''s median and range and the head''s median, printed
+    seq 1k, batch 1 53.6/66.5; seq 1k, largest batch that fits (16) 119.2/114.5; seq 2k, batch 1 58.0/83.7; seq 2k, largest
+    batch that fits (8) 119.2/114.5; seq 4k, batch 1 66.7/117.1; seq 4k, largest batch that fits (5) 136.6/115.8; seq 8k,
+    batch 1 84.2/115.8; seq 8k, largest batch that fits (2) 119.2/114.5; seq 16k, batch 1 119.2/114.5; seq 16k, largest batch
+    that fits (1) 119.2/114.5; seq 32k, batch 1 -/108.9; seq 32k, largest batch that fits (1) -/108.9. Median seconds from
+    launch to the end of step 1, base/head: seq 1k, batch 1 55.5/51.6; seq 1k, largest batch that fits (16) 62.2/57.3; seq
+    2k, batch 1 56.4/54.1; seq 2k, largest batch that fits (8) 60.8/56.7; seq 4k, batch 1 55.8/53.2; seq 4k, largest batch
+    that fits (5) 61.6/56.9; seq 8k, batch 1 59.5/53.7; seq 8k, largest batch that fits (2) 62.6/55.4; seq 16k, batch 1 60.0/56.5;
+    seq 16k, largest batch that fits (1) 60.0/56.5; seq 32k, batch 1 -/61.2; seq 32k, largest batch that fits (1) -/61.2.
+    Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 59.3/54.2; seq 1k, largest
+    batch that fits (16) 86.4/66.1; seq 2k, batch 1 60.3/56.9; seq 2k, largest batch that fits (8) 83.7/66.1; seq 4k, batch
+    1 62.0/56.6; seq 4k, largest batch that fits (5) 91.0/68.9; seq 8k, batch 1 71.4/59.0; seq 8k, largest batch that fits
+    (2) 85.9/65.4; seq 16k, batch 1 85.1/66.8; seq 16k, largest batch that fits (1) 85.1/66.8; seq 32k, batch 1 -/82.4; seq
+    32k, largest batch that fits (1) -/82.4. Step-1 gradient norm, the base''s median and range and the head''s median, printed
     and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch that fits (16) 0.3 (0.3 to 0.3)/0.3; seq 2k,
     batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (8) 0.2 (0.2 to 0.2)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3;
-    seq 4k, largest batch that fits (5) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that
-    fits (2) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k, largest batch that fits (1) 0.2 (0.2
+    seq 4k, largest batch that fits (5) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch
+    that fits (2) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k, largest batch that fits (1) 0.2 (0.2
     to 0.2)/0.2; seq 32k, batch 1 - (- to -)/0.3; seq 32k, largest batch that fits (1) - (- to -)/0.3. The update record,
     printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether
     every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 240/240, as the first base repeat; seq
@@ -117,35 +117,35 @@ result:
     seq 16k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1119.5
-    value: 2180.9
+    baseline: 1083.7
+    value: 2204.1
   - label: seq 1k, largest batch that fits (16)
-    baseline: 2705.9
-    value: 7608.9
+    baseline: 2699.2
+    value: 7652.0
   - label: seq 2k, batch 1
-    baseline: 2214.2
-    value: 4419.7
+    baseline: 2097.6
+    value: 4264.7
   - label: seq 2k, largest batch that fits (8)
-    baseline: 2871.5
-    value: 7294.1
+    baseline: 2862.5
+    value: 7263.3
   - label: seq 4k, batch 1
-    baseline: 2687.4
-    value: 7202.7
+    baseline: 2668.1
+    value: 7320.4
   - label: seq 4k, largest batch that fits (5)
-    baseline: 2905.0
-    value: 7105.0
+    baseline: 2888.5
+    value: 7026.5
   - label: seq 8k, batch 1
-    baseline: 2746.3
-    value: 6961.6
+    baseline: 2730.0
+    value: 6892.5
   - label: seq 8k, largest batch that fits (2)
-    baseline: 2816.4
-    value: 6925.0
+    baseline: 2812.8
+    value: 6873.1
   - label: seq 16k, batch 1
-    baseline: 2614.5
-    value: 6685.5
+    baseline: 2609.2
+    value: 6658.2
   - label: seq 16k, largest batch that fits (1)
-    baseline: 2614.5
-    value: 6685.5
+    baseline: 2609.2
+    value: 6658.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -186,7 +186,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal Sandboxes ran the official 3-repeat H200 compare.py benchmark (on public.ecr.aws/whitecircle/halo:hopper-1.3.0 with Volume v2 caching) and kernel verification. HuggingFace Jobs ran earlier H200 development sweeps and multi-rank CPU pytest suites."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -223,8 +223,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json"]
 agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Antigravity", model: "Claude Opus 5.5"}]
-notes: "Measured on 1x NVIDIA H200 (141 GiB) via HuggingFace Jobs using public.ecr.aws/whitecircle/halo:hopper-1.3.0. All 9 points that fit on base passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 2.4252x, +142.52%). Head also fits seq 32k batch 1 at 6,158.3 tok/s/GPU (108.9 GiB) where base OOMs, and reduces peak allocated memory at seq 4k batch 5 from 136.6 to 123.1 GiB."
-limitations: "Custom Triton FlashAttention-2 handles unpadded single-document causal rows (bf16/fp16, head_dim <= 128) and falls back to FlexAttention for padded, packed multi-document, fp32, or KV-cache decode calls. Memory-aware selective checkpointing calibrates on step 2 and reverts to full checkpointing whenever a batch exceeds the calibrated token count or nears the memory budget."
+notes: "Measured on 1x NVIDIA H200 (141 GiB) via Modal Sandboxes using public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48. All 9 points that fit on base passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 2.4452x, +144.52%, 9/9 outside noise, 240/240 optimizer updates matched). Head also fits seq 32k batch 1 at 6,189.8 tok/s/GPU (108.9 GiB) where base OOMs, and lowers peak allocated memory on all large points from 119.2-136.6 GiB down to 114.5-117.1 GiB."
+limitations: "Custom Triton FlashAttention-2 handles unpadded single-document causal rows with query.shape[2] == key.shape[2], bf16/fp16 inputs, and head_dim <= 128; padded batches, packed multi-document rows (detected via non-consecutive position_ids), fp32 inputs, or KV-cache decode fall back to FlexAttention or eager attention. Dynamic short conv falls back to eager above head_dim 256. Memory-aware selective checkpointing gates skipping on both sequence length and token count, updates calibration only on accelerator.sync_gradients steps, and reverts to full checkpointing near the 85% memory target."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
