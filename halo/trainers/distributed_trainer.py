@@ -319,13 +319,10 @@ class DistributedTrainerMixin(
         self._window_end_armed = True
         self._warned_empty_labels = False
         self._memory_margin_checked = False
+        # Each rank picks its checkpoint tiers from its own memory reading and batch shape, and a TP recompute replays
+        # the layer's collectives, so ranks that pick differently hang: one rank only.
         self._selective_gc = SelectiveGCController(
-            enabled=(
-                selective_gc_enabled()
-                and not parallelism_config.is_pp_mode
-                and not parallelism_config.has_ep_group
-                and not parallelism_config.is_cp_mode
-            ),
+            enabled=selective_gc_enabled() and parallelism_config.world_size <= 1,
             sync_min=_sync_min_int,
         )
 
