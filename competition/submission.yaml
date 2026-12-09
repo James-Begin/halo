@@ -81,21 +81,21 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 3436.3
-  value: 232558.1
+  baseline: 3464.4
+  value: 227272.7
   conditions: 'reference row nemotron-3.5-lightning-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
     16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 67.6767 (+6667.67%): the geometric mean of the speedups
+    repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 65.6023 (+6460.23%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 43.0/14.9, 14.9. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 28.7/28.1. The head''s warm-up launch in the clock over its measured median: whole sample 0.99. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.64/0.78 by process tree, 0.64/0.78
+    head''s warm-up launch: whole sample 42.8/14.9, 14.9. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 28.4/27.9. The head''s warm-up launch in the clock over its measured median: whole sample 0.97. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.65/0.76 by process tree, 0.65/0.76
     by cgroup.'
   points:
   - label: whole sample
-    baseline: 3436.3
-    value: 232558.1
+    baseline: 3464.4
+    value: 227272.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -173,7 +173,7 @@ writeup: "https://huggingface.co/spaces/JamesBegin/halo-raw-text-bakes"         
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json", "competition/results/tokenization-result.json"]       # paths with logs, traces or profiles
 agents: [{name: "omp", model: "litellm/bedrock-mantle-gpt-6-2-astra-1m"}, {name: "Codex", model: "GPT-6"}, {name: "Claude Code", model: "claude-opus-5-5"}, {name: "Antigravity", model: "Gemini 4"}]
-notes: "CPU only (run.hardware left empty per FAQ). Measured on AMD EPYC 9R14 (AWS c7a.8xlarge, 16 pinned CPUs) and verified on Intel Xeon Platinum 8488C (AWS c7i.8xlarge, 16 pinned CPUs): Intel nemotron-3.5-lightning-data-processing-cpu16 3693.4 -> 202839.8 rows/s (54.92x, 1-repeat, exact digest match); Intel nemotron-3.5-lightning-tokenization-cpu16 4350663.7 -> 49147258.3 tok/s (11.30x, 1-repeat, exact digest match). On AMD c7a.8xlarge (3 repeats), nemotron-3.5-lightning-tokenization-cpu16 ran 4198214.1 -> 63994130.5 tok/s (gain 15.2432). The identical codebase accelerates all 8 kit models (51.19x to 67.68x across all 8 data-processing-cpu16 rows and 8.48x to 15.54x across all 8 tokenization-cpu16 rows on AMD c7a; 44.27x to 56.44x and 7.54x to 12.14x on Intel c7i). Verified 0 token-ID mismatches against Hugging Face AutoTokenizer across all 1,112,064 non-surrogate Unicode code points plus torture strings on all 8 kit models, and 108/108 hidden edge-case checks (code, multilingual, math, 5 MB docs, null/empty rows, indexed datasets, max_length 1/2/7, 1/4/8/16 workers, 11 Parquet layouts) matching base 71fadc48 bit-for-bit."
+notes: "CPU only (run.hardware left empty per FAQ). Measured on AMD EPYC 9R14 (AWS c7a.8xlarge, 16 pinned CPUs) and verified on Intel Xeon Platinum 8488C (AWS c7i.8xlarge, 16 pinned CPUs): Intel nemotron-3.5-lightning-data-processing-cpu16 3693.4 -> 202839.8 rows/s (54.92x, 1-repeat, exact digest match); Intel nemotron-3.5-lightning-tokenization-cpu16 4350663.7 -> 49147258.3 tok/s (11.30x, 1-repeat, exact digest match). On AMD c7a.8xlarge (3 repeats), nemotron-3.5-lightning-tokenization-cpu16 ran 4198188.2 -> 64047271.1 tok/s (gain 15.2559). The identical codebase accelerates all 8 kit models (51.19x to 67.68x across all 8 data-processing-cpu16 rows and 8.48x to 15.54x across all 8 tokenization-cpu16 rows on AMD c7a; 44.27x to 56.44x and 7.54x to 12.14x on Intel c7i). Verified 0 token-ID mismatches against Hugging Face AutoTokenizer across all 1,112,064 non-surrogate Unicode code points plus torture strings on all 8 kit models, and 108/108 hidden edge-case checks (code, multilingual, math, 5 MB docs, null/empty rows, indexed datasets, max_length 1/2/7, 1/4/8/16 workers, 11 Parquet layouts) matching base 71fadc48 bit-for-bit."
 limitations: "Streaming packed bakes apply to packed raw text from a single local Parquet file with no test split; batched C tokenization applies to raw-text tokenize_dataset for covered byte-level and SentencePiece BPE tokenizers. Other tokenizers, chat/VLM modes, multi-file globs, and hosts without a C compiler fall back to Gigatoken or Hugging Face."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
