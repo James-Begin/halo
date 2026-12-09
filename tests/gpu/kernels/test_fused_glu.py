@@ -19,6 +19,7 @@ from halo.kernels.fused_glu import (
     gptoss_glu_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
+    softcapped_silu_mul_eager,
 )
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
@@ -99,6 +100,32 @@ def test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dty
         separate_out.backward(grad)
         assert torch.equal(packed_out, separate_out)
         assert torch.equal(packed_in.grad, torch.cat([gate.grad, up.grad], dim=-1))
+
+
+# Inkling 2's caps; inputs of scale 3 (gate) and 30 (up) reach well into both tanh softcaps.
+SOFTCAP_GATE, SOFTCAP_UP = 4.0, 25.0
+
+
+def test_softcapped_silu_matches_eager(dtype, tol):
+    """Inkling 2's ``tanh(gate / 4) * 4 * sigmoid(gate) * tanh(up / 25) * 25``, packed and split, forward and
+    gradient, against the fp32 eager chain the upstream module runs, in float64."""
+    combine = GluCombine.softcapped_silu(SOFTCAP_GATE, SOFTCAP_UP)
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    for n, width in ((1, 1152), (333, 1152), (4099, 1152), (17, 5)):
+        gate = torch.randn(n, width, generator=generator, device="cuda", dtype=dtype) * 3
+        up = torch.randn(n, width, generator=generator, device="cuda", dtype=dtype) * 30
+        base = torch.cat([gate, up], dim=-1)
+        grad = torch.randn(n, width, generator=generator, device="cuda", dtype=dtype)
+        reference = base.double().requires_grad_(True)
+        expected = softcapped_silu_mul_eager(*reference.chunk(2, dim=-1), SOFTCAP_GATE, SOFTCAP_UP)
+        expected.backward(grad.double())
+        for call in (combine.packed, lambda gu: combine(*gu.chunk(2, dim=-1))):
+            gate_up = base.clone().requires_grad_(True)
+            out = call(gate_up)
+            out.backward(grad)
+            assert out.shape == (n, width)
+            assert max_abs_rel_err(out, expected) < tol, (n, width, dtype)
+            assert max_abs_rel_err(gate_up.grad, reference.grad) < tol, (n, width, dtype)
 
 
 def test_packed_glu_keeps_leading_dims():
@@ -308,6 +335,12 @@ def run(ctx) -> dict:
                     f"fused_gate_up_layouts_match_eager[{combine.name}-{dtype}-{width}]",
                     lambda: test_fused_gate_up_layouts_match_eager(combine, eager_fn, dtype, tol, width),
                 )
+    for dtype, tol in PACKED_DTYPE_TOLS:
+        record_check(
+            checks,
+            f"softcapped_silu_matches_eager[{dtype}]",
+            lambda: test_softcapped_silu_matches_eager(dtype, tol),
+        )
     for combine in PACKED_CLAMPED:
         for dtype in (torch.float32, torch.bfloat16):
             for width in PACKED_CLAMPED_WIDTHS:
