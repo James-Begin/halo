@@ -158,9 +158,10 @@ def _attn_res_bwd_dx_kernel(
     q_ptr,
     dy_ptr,
     w_ptr,
-    ds_ptr,
     rstd_ptr,
-    c_ptr,
+    dx_dy_ptr,
+    dx_q_ptr,
+    ds_ptr,
     dblk_ptr,
     dpart_ptr,
     n_tokens,
@@ -178,23 +179,45 @@ def _attn_res_bwd_dx_kernel(
     inv_sqrt_h,
     NUM_Q: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    WRITE_DS: tl.constexpr,
 ):
     n = tl.program_id(0).to(tl.int64)
     k = tl.program_id(1).to(tl.int64)
     h0 = tl.program_id(2) * BLOCK_H
     cols = h0 + tl.arange(0, BLOCK_H)
     mask = cols < width
+    # Every program of a token derives its few softmax and norm coefficients from the [blocks, queries] dot products
+    # rather than reading them from a pass of their own: ds = w * (dw - sum_k(w * dw)) with dw = rstd * <x, dy>, and
+    # c = rstd^2 / width * sum_q(w * <x, dy> + ds * <x, q> / sqrt(width)).
+    ks = tl.arange(0, BLOCK_K)
+    qs = tl.arange(0, BLOCK_Q)
+    q_mask = qs < NUM_Q
+    tile = (n * n_blocks + ks[:, None]) * NUM_Q + qs[None, :]
+    tile_mask = (ks[:, None] < n_blocks) & q_mask[None, :]
+    r_k = tl.load(rstd_ptr + n * n_blocks + ks, mask=ks < n_blocks, other=0.0)
+    w_kq = tl.load(w_ptr + tile, mask=tile_mask, other=0.0)
+    dw_kq = r_k[:, None] * tl.load(dx_dy_ptr + tile, mask=tile_mask, other=0.0)
+    weighted_dw = tl.sum(w_kq * dw_kq, axis=0)
+    own = (n * n_blocks + k) * NUM_Q + qs
+    r = tl.load(rstd_ptr + n * n_blocks + k)
+    w_q = tl.load(w_ptr + own, mask=q_mask, other=0.0)
+    x_dy_q = tl.load(dx_dy_ptr + own, mask=q_mask, other=0.0)
+    ds_q = w_q * (r * x_dy_q - weighted_dw)
+    x_q_q = tl.load(dx_q_ptr + own, mask=q_mask, other=0.0)
+    ck = (r * r / width) * tl.sum(w_q * x_dy_q + ds_q * x_q_q, axis=0)
+    if WRITE_DS:
+        if tl.program_id(2) == 0:
+            tl.store(ds_ptr + own, ds_q, mask=q_mask)
     if k < n_blocks - 1:
         x = tl.load(blk_ptr + n * stride_blk_n + k * stride_blk_k + cols, mask=mask, other=0.0).to(tl.float32)
     else:
         x = tl.load(part_ptr + n * stride_part_n + cols, mask=mask, other=0.0).to(tl.float32)
-    r = tl.load(rstd_ptr + n * n_blocks + k)
-    ck = tl.load(c_ptr + n * n_blocks + k)
-    base = (n * n_blocks + k) * NUM_Q
     d_xhat = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for qi in tl.static_range(NUM_Q):
-        wq = tl.load(w_ptr + base + qi)
-        dsq = tl.load(ds_ptr + base + qi) * inv_sqrt_h
+        wq = tl.sum(tl.where(qs == qi, w_q, 0.0), axis=0)
+        dsq = tl.sum(tl.where(qs == qi, ds_q, 0.0), axis=0) * inv_sqrt_h
         dy = tl.load(dy_ptr + n * stride_dy_n + qi * stride_dy_q + cols, mask=mask, other=0.0).to(tl.float32)
         qv = tl.load(q_ptr + qi * stride_q + cols, mask=mask, other=0.0).to(tl.float32)
         d_xhat += wq * dy + dsq * qv
@@ -306,21 +329,21 @@ class _FusedAttentionResidual(torch.autograd.Function):
             BLOCK_H=block_h,
             num_warps=warps,
         )
-        dw = rstd.unsqueeze(-1) * dx_dy
-        ds = weights * (dw - (weights * dw).sum(dim=1, keepdim=True))
-        c = (rstd * rstd / width) * (weights * dx_dy + ds * dx_q).sum(dim=-1)
-
         dblk = torch.empty_like(blk)
         dpart = torch.empty_like(part)
+        write_ds = ctx.needs_input_grad[2]
+        # The softmax backward's score gradient leaves the kernel only for the queries' own gradient.
+        ds = torch.empty_like(dx_q) if write_ds else dx_q
         _attn_res_bwd_dx_kernel[(n_tokens, n_blocks, triton.cdiv(width, _MIX_BLOCK_H))](
             blk,
             part,
             q2d,
             dy,
             weights,
-            ds,
             rstd,
-            c,
+            dx_dy,
+            dx_q,
+            ds,
             dblk,
             dpart,
             n_tokens,
@@ -338,9 +361,12 @@ class _FusedAttentionResidual(torch.autograd.Function):
             inv_sqrt_h,
             NUM_Q=num_q,
             BLOCK_H=_MIX_BLOCK_H,
+            BLOCK_K=triton.next_power_of_2(n_blocks),
+            BLOCK_Q=triton.next_power_of_2(num_q),
+            WRITE_DS=write_ds,
         )
         dq = None
-        if ctx.needs_input_grad[2]:
+        if write_ds:
             coeff = ds * rstd.unsqueeze(-1) * inv_sqrt_h  # [N, K, Q]
             dq_f = torch.einsum("nkq,nkh->qh", coeff[:, :n_prev], blk.float()) + torch.einsum(
                 "nq,nh->qh", coeff[:, n_prev], part.float()
