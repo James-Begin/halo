@@ -5,6 +5,9 @@ margins, OOM disabling, and multi-rank lockstep."""
 from __future__ import annotations
 
 import functools
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,6 +19,12 @@ from torch.utils.checkpoint import checkpoint
 from halo.models import selective_gc
 from halo.models.gradient_checkpointing import run_attn_block_with_selective_gc, run_mlp_with_selective_gc
 from halo.models.selective_gc import SelectiveGCController, _choose_layer_tiers, _choose_suffix_skip_count
+
+
+@pytest.fixture(autouse=True)
+def _opt_in(monkeypatch):
+    """Selective GC is off unless HALO_SELECTIVE_GC=1; these tests exercise it switched on."""
+    monkeypatch.setattr(selective_gc, "_SELECTIVE_GC_ENABLED", True)
 
 
 class _FakeCudaMemory:
@@ -413,6 +422,16 @@ def test_choose_layer_tiers_attn_only_accounts_for_non_attn_norms_via_attn_bytes
     )
     assert middle_no_attn == 5 and full_no_attn == 0
     assert middle_exact == 4 and full_exact == 0
+
+
+def test_off_by_default():
+    env = {k: v for k, v in os.environ.items() if k != "HALO_SELECTIVE_GC"}
+    code = (
+        "from halo.models import selective_gc as s; "
+        "assert not s.selective_gc_enabled(); "
+        "assert s.SelectiveGCController(enabled=True)._state == 'disabled'"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
 if __name__ == "__main__":
