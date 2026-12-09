@@ -10,13 +10,17 @@ import json
 import re
 from pathlib import Path
 
-import awkward as ak
 import numpy as np
 import pyarrow as pa
 
 from halo.env import env_flag
 from halo.hardware import available_cpu_count
 from halo.kernels.launch_library import LaunchLibrary
+
+try:
+    import awkward as ak
+except ImportError:  # the gigatoken extra brings it; without it the encoder stays off
+    ak = None
 
 TEKKEN_SPLIT = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
@@ -85,7 +89,7 @@ _SIGNATURES = {
 
 
 def _start_build() -> LaunchLibrary | None:
-    if not env_flag("HALO_RAW_TEXT_GIGATOKEN") or not env_flag("HALO_BYTE_LEVEL_BPE", default=True):
+    if ak is None or not env_flag("HALO_RAW_TEXT_GIGATOKEN") or not env_flag("HALO_BYTE_LEVEL_BPE", default=True):
         return None
     return LaunchLibrary(_SOURCE, _SIGNATURES, header=("unicode_classes.h", _UNICODE_GENERATOR))
 
