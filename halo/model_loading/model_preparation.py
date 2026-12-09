@@ -27,6 +27,7 @@ from halo.models.attention.backend_setup import (
     ensure_cudnn_sdpa_off_on_affected_hopper,
     install_fa4_varlen_softcap_refusal,
     patch_sdpa_for_wide_heads,
+    patch_transformers_fa3_interface,
     patch_transformers_flash_unpad_memo,
     patch_transformers_flash_varlen_int_seqlen,
     patch_transformers_packed_sequence_probe,
@@ -193,6 +194,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # again in the checkpoint recompute.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_flash_unpad_memo()
+    # Else each FA3 call crosses flash_attn_interface's torch.library layers, host time a short row's step waits on.
+    if attn_implementation == "flash_attention_3":
+        patch_transformers_fa3_interface()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):

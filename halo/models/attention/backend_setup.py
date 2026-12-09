@@ -1,5 +1,5 @@
-"""Process-wide attention backend fixes (flash varlen seqlens and unpad memo, FA4's varlen softcap refusal,
-wide-head SDPA, Hopper's cuDNN SDPA backward, flex compile) and the FA4 warm-up."""
+"""Process-wide attention backend fixes (flash varlen seqlens and unpad memo, FA3's direct launch, FA4's varlen
+softcap refusal, wide-head SDPA, Hopper's cuDNN SDPA backward, flex compile) and the FA4 warm-up."""
 
 from __future__ import annotations
 
@@ -13,9 +13,11 @@ from transformers import PreTrainedModel, masking_utils
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import sdpa_attention as _sdpa_mod
 from transformers.integrations.flex_attention import WrappedFlexAttention, flex_attention
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_pinned
 from halo.hardware import is_hopper_gpu
+from halo.models.attention.fa3_launch import build_fa3_attention_forward
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import attention_calls, non_causal_attention_calls
@@ -25,6 +27,7 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
+from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -100,6 +103,33 @@ def patch_transformers_flash_unpad_memo() -> None:
 
     memoized._halo_unpad_memo = True
     flash_utils._get_unpad_data = memoized
+
+
+def patch_transformers_fa3_interface() -> None:
+    """Give transformers' ``flash_attention_3`` registry entry FA3's CUDA ops called directly for the dense and varlen
+    calls it makes, keeping its own interface for every other call. Process-wide and idempotent."""
+    upstream = ALL_ATTENTION_FUNCTIONS["flash_attention_3"]
+    if getattr(upstream, "_halo_fa3_launch", False):
+        return
+    verify_upstream_parameters(
+        upstream,
+        (
+            "module",
+            "query",
+            "key",
+            "value",
+            "attention_mask",
+            "dropout",
+            "scaling",
+            "sliding_window",
+            "softcap",
+            "is_causal",
+            "s_aux",
+            "kwargs",
+        ),
+        "build_fa3_attention_forward",
+    )
+    ALL_ATTENTION_FUNCTIONS.register("flash_attention_3", build_fa3_attention_forward(upstream))
 
 
 def _with_varlen_softcap_refusal(fn, varlen: bool):
