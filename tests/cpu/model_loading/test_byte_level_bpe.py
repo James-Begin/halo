@@ -4,6 +4,7 @@ and a SentencePiece-style one trained here, adversarial and random strings throu
 refuse, and the generated Unicode tables."""
 
 import json
+import os
 import random
 import subprocess
 import sys
@@ -333,6 +334,19 @@ def test_unicode_table_generator_runs_standalone(tmp_path):
     text = output.read_text()
     assert "#define UNICODE_CLASS_RANGES " in text
     assert "#define UNICODE_COMPOSITIONS_COUNT " in text
+
+
+def test_a_bare_install_imports_the_bake_with_the_encoder_off():
+    # awkward comes with the gigatoken extra; with neither installed the bake still imports and falls back.
+    code = (
+        "import sys\n"
+        "sys.modules['awkward'] = sys.modules['gigatoken'] = None\n"
+        "import halo.data.preprocessed.parquet_text\n"
+        "from halo.model_loading import byte_level_bpe, tokenizer_backend\n"
+        "assert byte_level_bpe._library is None and tokenizer_backend.gigatoken is None\n"
+    )
+    env = {**os.environ, "HALO_RAW_TEXT_GIGATOKEN": "1", "HALO_BYTE_LEVEL_BPE": "1"}
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
 if __name__ == "__main__":

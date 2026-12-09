@@ -15,6 +15,9 @@ if TYPE_CHECKING:
 
 try:
     import awkward as ak
+except ImportError:  # the gigatoken extra brings it, for Gigatoken and Halo's C encoder alike
+    ak = None
+try:
     import gigatoken
 except ImportError:
     gigatoken = None
