@@ -29,6 +29,11 @@ def _cast_to(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return tensor if tensor.dtype == dtype else tensor.to(dtype)
 
 
+def _scaled_mm(a: torch.Tensor, b: torch.Tensor, scaling: float) -> torch.Tensor:
+    """``scaling * (a @ b)``, scaled in the GEMM's epilogue; ``beta=0`` never reads the empty output."""
+    return a.new_empty((a.shape[0], b.shape[1])).addmm_(a, b, beta=0.0, alpha=scaling)
+
+
 class _FusedFrozenBaseLoRA(torch.autograd.Function):
     """Frozen-base LoRA linear with ``dropout=0``: fuses ``base + scaling * (x @ A.T @ B.T)`` via ``addmm_`` and
     fuses ``dx_base + dx_lora`` into one ``addmm_`` in backward, supporting fp32 adapters over bf16/fp16 activations."""
@@ -65,13 +70,12 @@ class _FusedFrozenBaseLoRA(torch.autograd.Function):
         a_w = _cast_to(lora_a_w, dtype)
         b_w = _cast_to(lora_b_w, dtype)
         dh = torch.mm(dy2d, b_w)
-        dh.mul_(scaling)
-        d_lora_b = _cast_to(torch.mm(dy2d.t(), h * scaling), lora_b_w.dtype) if ctx.needs_input_grad[4] else None
-        d_lora_a = _cast_to(torch.mm(dh.t(), x2d), lora_a_w.dtype) if ctx.needs_input_grad[3] else None
+        d_lora_b = _cast_to(_scaled_mm(dy2d.t(), h, scaling), lora_b_w.dtype) if ctx.needs_input_grad[4] else None
+        d_lora_a = _cast_to(_scaled_mm(dh.t(), x2d, scaling), lora_a_w.dtype) if ctx.needs_input_grad[3] else None
         dx = None
         if ctx.needs_input_grad[0]:
             dx = torch.mm(dy2d, base_w)
-            dx.addmm_(dh, a_w)
+            dx.addmm_(dh, a_w, alpha=scaling)
             dx = dx.view(ctx.shape)
         return dx, None, None, d_lora_a, d_lora_b, None
 
@@ -114,11 +118,10 @@ class _FusedFrozenBaseLoRADropout(torch.autograd.Function):
         a_w = _cast_to(lora_a_w, dtype)
         b_w = _cast_to(lora_b_w, dtype)
         dh = torch.mm(dy2d, b_w)
-        dh.mul_(scaling)
-        d_lora_b = _cast_to(torch.mm(dy2d.t(), h * scaling), lora_b_w.dtype) if ctx.needs_input_grad[5] else None
-        d_lora_a = _cast_to(torch.mm(dh.t(), x_drop2d), lora_a_w.dtype) if ctx.needs_input_grad[4] else None
+        d_lora_b = _cast_to(_scaled_mm(dy2d.t(), h, scaling), lora_b_w.dtype) if ctx.needs_input_grad[5] else None
+        d_lora_a = _cast_to(_scaled_mm(dh.t(), x_drop2d, scaling), lora_a_w.dtype) if ctx.needs_input_grad[4] else None
         dx_base = torch.mm(dy2d, base_w).view(ctx.shape) if ctx.needs_input_grad[0] else None
-        dx_drop = torch.mm(dh, a_w).view(ctx.shape) if ctx.needs_input_grad[1] else None
+        dx_drop = _scaled_mm(dh, a_w, scaling).view(ctx.shape) if ctx.needs_input_grad[1] else None
         return dx_base, dx_drop, None, None, d_lora_a, d_lora_b, None
 
 
