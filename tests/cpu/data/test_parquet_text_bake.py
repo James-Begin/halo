@@ -20,6 +20,10 @@ from halo.data.sources.parquet_pages import row_group_windows
 from halo.model_loading import byte_level_bpe as bpe
 from halo.model_loading.tokenizer_file import GigatokenDocumentTokenizer
 from tests.common.models import MISTRAL3_119B_MOE, PINNED_REVISIONS, QWEN3_0_6B
+
+# The Mistral release's tokenizer revision, pinned here because tests/common belongs to the benchmark kit, which
+# stays identical to the base commit.
+_REVISIONS = {**PINNED_REVISIONS, MISTRAL3_119B_MOE: "a11f36bebf709121056b1dbcc943d1c6afbe494d"}
 from tests.common.tokenizers import load_cached_config, load_cached_tokenizer
 
 
@@ -27,7 +31,7 @@ from tests.common.tokenizers import load_cached_config, load_cached_tokenizer
 def model_dir(tmp_path, request):
     pytest.importorskip("gigatoken")
     model = getattr(request, "param", QWEN3_0_6B)
-    revision = PINNED_REVISIONS.get(model)
+    revision = _REVISIONS.get(model)
     directory = tmp_path / "model"
     load_cached_tokenizer(model, revision=revision).save_pretrained(directory)
     load_cached_config(model, revision=revision).save_pretrained(directory)
