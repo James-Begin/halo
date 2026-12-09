@@ -37,6 +37,9 @@ from tests.common.tokenizers import load_cached_processor, load_cached_tokenizer
 MODEL_NAME = QWEN3_0_6B
 VLM_MODEL_NAME = QWEN2_5_VL_3B
 VLM_MODEL_REVISION = PINNED_REVISIONS[QWEN2_5_VL_3B]
+# The Mistral release's tokenizer revision, pinned here because tests/common belongs to the benchmark kit, which
+# stays identical to the base commit.
+MISTRAL_REVISION = "a11f36bebf709121056b1dbcc943d1c6afbe494d"
 
 
 class PreprocessingArgsStub:
@@ -72,7 +75,7 @@ def test_hf_backend_is_passthrough():
 
 def test_file_document_tokenizer_matches_transformers_and_defers_mutations(tmp_path, monkeypatch):
     pytest.importorskip("gigatoken")
-    revision = PINNED_REVISIONS[MISTRAL3_119B_MOE]
+    revision = MISTRAL_REVISION
     hf_tokenizer = load_cached_tokenizer(MISTRAL3_119B_MOE, revision=revision)
     for name in ("tokenizer.json", "tokenizer_config.json"):
         cached = try_to_load_from_cache(MISTRAL3_119B_MOE, name, revision=revision)
