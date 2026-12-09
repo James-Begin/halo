@@ -218,6 +218,16 @@ sliding-window mask builders test `position_ids` for packed documents whenever n
 `flash_attention_mask` discards the packed mask that test feeds. The skip reads the mask interface off the
 registry per model, so an SDPA, eager or flex model in the same process keeps the probe its packed mask needs.
 
+**FA3's direct launch.** A load on `flash_attention_3` registers `build_fa3_attention_forward`
+(`halo/models/attention/fa3_launch.py`) as transformers' `flash_attention_3` interface
+(`patch_transformers_fa3_interface`, from `apply_family_patches`). Its autograd function calls
+`torch.ops.flash_attn_3.fwd` and `bwd` directly, with `num_splits=1` as `flash_attn_interface` passes, which skips the
+interface's Python and `torch.library` layers: host time a short row's step waits on. It takes the calls transformers
+would send to the dense or varlen kernel with no mask, softcap, sinks or paged cache, and hands every other call to
+transformers' function. `kernels/test_fa3_launch.py` holds it bit-equal to transformers' under the deterministic
+backward. On `qwen3-4b-sft-1gpu` at 1,024 tokens it cuts a step from 136 to 123 ms on one H100; at 4,096 tokens, where
+the GPU is the bound, the step is unchanged.
+
 **Gradient checkpointing with EP.** EP MoE layers go through `enable_scoped_gradient_checkpointing`
 (`halo/models/gradient_checkpointing.py`), which enables GC and installs the recompute scope its
 recompute replays the DeepEP dispatch from. Enabling GC by any other route leaves EP without that scope

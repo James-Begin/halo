@@ -8,7 +8,7 @@ Qwen3.5 / Qwen3.6 share the name prefix but use a different `Qwen3_5*` class hie
 
 ## Qwen3 dense
 
-Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no patching.
+Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM` classes.
 
 - FSDP2 is the default under torchrun; under `accelerate launch` the `--config_file` decides.
 - TP runs HF's native `tp_plan="auto"`, which shards attention and MLP.
@@ -16,6 +16,19 @@ Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no pa
 - PP is registered for the dense family; the tie gate refuses the tied 0.6B, 1.7B and 4B checkpoints, and 8B and
   up split ([Pipeline Parallelism](../parallelism/pipeline-parallelism.md#model-support)).
 - LoRA runs under FSDP/DP and CP and is rejected at construction under TP ([PEFT](../optimization/peft.md#parallelism-compatibility)).
+
+`apply_qwen3_patches` (`halo/models/families/qwen3.py`, run from `apply_family_patches` before Liger's applier)
+replaces the CUDA forwards:
+
+- The MLP, `Qwen3MLP` or the `LigerSwiGLUMLP` Liger swaps in, runs `fused_glu_down_proj`, which saves no activated
+  `[tokens, intermediate]` tensor for `down_proj`'s backward.
+- The decoder layer runs `input_layernorm` and `post_attention_layernorm` on torch's fused `F.rms_norm` where the
+  module holds no hook and an unsharded weight. At the hidden width it runs as fast as Liger's kernel on the GPU for
+  about a third of the host time, and it multiplies the weight before its one rounding, so it lands nearer an fp64
+  norm. The head-width q and k norms keep Liger's kernel, 1.6 to 2.8 times faster than torch's at 4,096 tokens.
+  `kernels/test_qwen3_hidden_norm.py` checks the split. With `HALO_SELECTIVE_GC=1` the layer checkpoints its attention
+  and MLP blocks apart ([Configuration Reference → Environment variables](../reference/configuration-reference.md#environment-variables)).
+- Without Liger, `Qwen3RMSNorm` and `apply_rotary_pos_emb` run on Liger's kernels all the same.
 
 ### Configs
 
