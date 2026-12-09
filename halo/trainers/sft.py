@@ -3,6 +3,7 @@ metrics, folded across the world once per log."""
 
 import inspect
 import logging
+import weakref
 from functools import cached_property
 from typing import ClassVar
 
@@ -154,6 +155,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
         self._fused_sft_head_checked: dict[int, bool] = {}
+        self._fused_sft_head_bases: weakref.WeakKeyDictionary[torch.nn.Module, torch.nn.Module] = (
+            weakref.WeakKeyDictionary()
+        )
 
     def _use_fused_sft_head(self, model, inputs, prediction_loss_only: bool | None) -> bool:
         """Whether this micro-batch can score through :func:`fused_sft_head_loss` without materializing logits."""
@@ -179,7 +183,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             )
         ):
             return False
-        base = base_transformers_model(model)
+        bases = getattr(self, "_fused_sft_head_bases", None)
+        if bases is None:
+            bases = self._fused_sft_head_bases = weakref.WeakKeyDictionary()
+        base = bases.get(model)
+        if base is None:
+            # Once per wrapper: unwrapping walks every submodule and reads installed packages' metadata.
+            base = bases[model] = base_transformers_model(model)
         key = id(base)
         checked = getattr(self, "_fused_sft_head_checked", None)
         if checked is None:
