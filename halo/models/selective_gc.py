@@ -16,7 +16,8 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-_SELECTIVE_GC_ENABLED = env_flag("HALO_SELECTIVE_GC", True)
+# Off unless HALO_SELECTIVE_GC=1: Halo ships gradient_checkpointing_plan: auto for lighter checkpointing.
+_SELECTIVE_GC_ENABLED = env_flag("HALO_SELECTIVE_GC", False)
 _DEFAULT_MEM_FRACTION = env_positive_float("HALO_SELECTIVE_GC_MEM_FRACTION", 0.85)
 _MIN_FREE_BYTES = 6 * 1024**3
 _MIN_FREE_FRACTION = 0.10
