@@ -12,41 +12,43 @@
 
 ## What changed and why
 
-We sped up Inkling-2-Mini LoRA SFT across the training loop without changing the trained update, step-1 gradient norms, or micro-batch digests.
+We sped up Inkling-2-Mini LoRA SFT with kernels and fewer launches, without changing what the run trains. Micro-batch digests are identical to the base's, step-1 losses stay inside the base's band, step-1 gradient norms match, and every optimizer step updates the same 240 parameters. Gradient checkpointing runs as the base runs it. The branch carries a selective checkpointing mode, but it is off unless `HALO_SELECTIVE_GC=1` is set, and it was off for every number on this page.
 
 ### Primary contribution unique to `opt-inkling`
 
-Roughly 1,960 lines of Inkling-2-specific code drive the track speedup:
+About 2,600 lines of Inkling-2-specific code carry the speedup:
 
 - `halo/kernels/inkling2_flash_attn.py`: custom Triton FlashAttention-2 kernel for unpadded single-document sequences with matching query and key lengths. It processes all batch rows in one launch, folds softmax sinks directly into the online normalizer, skips relative-bias loads outside `rel_extent`, and writes `d_position_bias` without atomics.
-- `halo/kernels/fused_inkling2.py` and `halo/kernels/fused_glu.py`: fused Triton kernels for Inkling-2 block and message attention residuals, static and dynamic short convolutions with eager fallback above `head_dim` 256, dual-RMSNorm message gates, sigmoid-gated output projections, softcapped SwiGLU, and native `F.rms_norm`.
-- `halo/models/families/inkling2.py`, `halo/models/attention/inkling2_relative_flex.py`, and `halo/distributed/expert_parallel/families/inkling2.py`: wires the Inkling-2 kernels into the model and detects packed multi-document rows from non-consecutive `position_ids`.
+- `halo/kernels/fused_inkling2.py` and `halo/kernels/fused_glu.py`: fused Triton kernels for Inkling-2 block and message attention residuals, static and dynamic short convolutions with eager fallback above `head_dim` 256, dual-RMSNorm message gates, sigmoid-gated output projections, softcapped SwiGLU, and native `F.rms_norm`. The attention residuals' backward derives its per-block coefficients inside its `dx` kernel, which removes about 1,400 small launches per step at `1024x1`, where the CPU sets the step time.
+- `halo/models/families/inkling2.py`, `halo/models/attention/inkling2_relative_flex.py`, and `halo/distributed/expert_parallel/families/inkling2.py`: wire the Inkling-2 kernels into the model and detect packed multi-document rows from non-consecutive `position_ids`.
 
 ### Shared Halo training-loop code
 
 The following shared files are also present in our other tracks and are credited on `opt-hf`:
 
-- `halo/models/selective_gc.py` and `halo/models/gradient_checkpointing.py`: memory-aware selective gradient checkpointing with per-call recompute byte calibration, variable sequence-length and `gradient_accumulation_steps` guards, and an 85% VRAM target with a 10% free-memory floor.
-- `halo/kernels/fused_lora.py`, `halo/model_loading/liger/cross_entropy.py`, `halo/optimizers/adamw_bf16.py`, and `halo/trainers/parallelism/grad_clipping.py`: frozen-base PEFT LoRA fusion, big-chunk fused linear cross-entropy over supervised tokens, and Hopper `sm_90` multi-tensor `AdamWBF16` with deferred gradient clipping.
+- `halo/kernels/fused_lora.py`: frozen-base PEFT LoRA in cuBLAS `addmm_` epilogues. The LoRA scale rides in the backward GEMMs' `alpha`, which drops two launches per adapted projection; at the row's scale of 2 the gradients are bit-identical.
+- `halo/model_loading/liger/cross_entropy.py` and `halo/trainers/sft.py`: big-chunk fused linear cross-entropy over supervised tokens. The gate that picks it unwraps the model once per wrapper instead of once per step.
+- `halo/optimizers/adamw_bf16.py` and `halo/trainers/parallelism/grad_clipping.py`: Hopper `sm_90` multi-tensor `AdamWBF16` with deferred gradient clipping.
+- `halo/models/selective_gc.py` and `halo/models/gradient_checkpointing.py`: memory-aware selective checkpointing, opt-in through `HALO_SELECTIVE_GC=1` and off in every measurement here.
 
 ## Result
 
-Measured on one NVIDIA H200 with 141 GiB memory on Modal Sandboxes against base commit `71fadc48426797d70e9f69a90944587dd86d839a` from clean head commit `cf76dcc582fc`. Each side ran 25 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. Geometric mean throughput across the 9 points both sides fit rose from 2,407.0 to 5,885.7 tokens/s/GPU, a gain of 2.4452x or +144.52%. Peak allocated memory dropped on every large point from 119.2-136.6 GiB down to 114.5-117.1 GiB, and `seq 32k, batch 1` fits on head at 6,189.8 tokens/s/GPU using 108.9 GiB where base OOMs. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, matched step-1 gradient norms across all 9 points, and matched `240/240` optimizer parameter updates.
+Measured with `compare.py run inkling2-mini-sft-lora-1gpu` on one NVIDIA H100 80GB HBM3, a Google Cloud `a3-highgpu-1g`. The base is commit `71fadc48426797d70e9f69a90944587dd86d839a` and the head is commit `15502feda667`. Each side ran 25 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. The container was set up as a judge would run it: read-only root, clone and model cache, `--network none`, a tmpfs `/tmp` and a fresh `HOME`.
 
-The submitted tip differs from that commit in one training-path change: selective checkpointing in `halo/trainers/distributed_trainer.py` now turns on for single-rank jobs only, where it used to turn on whenever PP, EP and CP were off. Both conditions hold on this one-GPU row, so the submitted tip runs the code path measured here.
+Geometric mean throughput across the 5 points both sides fit rose from 1,978.7 to 4,458.6 tokens/s/GPU, a gain of 2.2533x or +125.33%. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `240/240` optimizer parameter updates. On the 80 GB card the base runs out of memory from `seq 8k, batch 1` up, so those points do not count; the head fits `8k` and `16k` and holds less peak memory than the base at every point both fit.
+
+The submitted tip adds only this page, the manifest and `competition/results/result.json` to that commit.
 
 | Point | Base tok/s/GPU | Head tok/s/GPU | Speedup | Base GiB | Head GiB |
 |---|---:|---:|---:|---:|---:|
-| seq 1k, batch 1 | 1,083.7 | 2,204.1 | 2.034x | 53.6 | 66.5 |
-| seq 1k, batch 16 | 2,699.2 | 7,652.0 | 2.835x | 119.2 | 114.5 |
-| seq 2k, batch 1 | 2,097.6 | 4,264.7 | 2.033x | 58.0 | 83.7 |
-| seq 2k, batch 8 | 2,862.5 | 7,263.3 | 2.537x | 119.2 | 114.5 |
-| seq 4k, batch 1 | 2,668.1 | 7,320.4 | 2.744x | 66.7 | 117.1 |
-| seq 4k, batch 5 | 2,888.5 | 7,026.5 | 2.433x | 136.6 | 115.8 |
-| seq 8k, batch 1 | 2,730.0 | 6,892.5 | 2.525x | 84.2 | 115.8 |
-| seq 8k, batch 2 | 2,812.8 | 6,873.1 | 2.444x | 119.2 | 114.5 |
-| seq 16k, batch 1 | 2,609.2 | 6,658.2 | 2.552x | 119.2 | 114.5 |
-| seq 32k, batch 1 | OOM | 6,189.8 | fits on head only | - | 108.9 |
+| seq 1k, batch 1 | 1,141.4 | 1,690.3 | 1.481x | 53.6 | 51.2 |
+| seq 1k, batch 6 | 2,360.5 | 7,373.3 | 3.124x | 75.5 | 59.0 |
+| seq 2k, batch 1 | 2,005.7 | 3,277.6 | 1.634x | 58.0 | 53.2 |
+| seq 2k, batch 3 | 2,415.0 | 7,064.0 | 2.925x | 75.5 | 59.0 |
+| seq 4k, batch 1 | 2,324.2 | 6,106.5 | 2.627x | 66.7 | 56.4 |
+| seq 8k, batch 1 | OOM | 6,971.1 | not counted | - | 62.2 |
+| seq 16k, batch 1 | OOM | 7,017.8 | not counted | - | 75.1 |
+| seq 32k, batch 1 | OOM | OOM | - | - | - |
 
 ## How to reproduce
 
@@ -54,12 +56,14 @@ The submitted tip differs from that commit in one training-path change: selectiv
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-Needs one NVIDIA H200 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one launch takes about 2 minutes.
+Needs one NVIDIA H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one launch takes about a minute.
 
 ## Platforms used
 
-- Modal Sandboxes and Volume v2: ran the clean-HEAD 3-repeat `compare.py run inkling2-mini-sft-lora-1gpu` benchmark on 1x NVIDIA H200, taking about 3.3 GPU-hours and about $15 of Modal credits on `public.ecr.aws/whitecircle/halo:hopper-1.3.0` with persistent Volume v2 caching for weights, Triton kernels, and reference data.
-- HuggingFace Jobs: ran earlier H200 development iterations and `cpu-upgrade` `ruff` and `pytest -m cpu` verification runs with 819 passed and 4,196 subtests passed on `cf76dcc5`.
+- Google Cloud Compute Engine: one spot `a3-highgpu-1g` (1x H100 80GB) ran the 3-repeat `compare.py run` above, the GPU tests for each kernel change, base-against-head A/B launches and the `torch.profiler` and `py-spy` traces behind the launch cuts.
+- Google Cloud Compute Engine: one spot `n2-standard-16` ran the full `pytest -m cpu` suite of the submitted code in the same image.
+- Modal Sandboxes and Volume v2: ran H200 development runs and the earlier 3-repeat H200 benchmark, which took about 3.3 GPU-hours and $15 of Modal credits on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
+- HuggingFace Jobs: ran earlier H200 development iterations and `cpu-upgrade` `ruff` and `pytest -m cpu` runs.
 
 ## What it builds on
 
@@ -67,7 +71,7 @@ Halo `71fadc48426797d70e9f69a90944587dd86d839a` and the packages pre-installed i
 
 ## Limits
 
-The Triton FlashAttention-2 kernel handles unpadded single-document causal rows with `query.shape[2] == key.shape[2]`, bf16 or fp16 inputs, and `head_dim <= 128`. Padded batches, packed multi-document rows, fp32 inputs, and KV-cache decode fall back to FlexAttention or eager attention. Dynamic short convolution falls back to eager above `head_dim` 256. Selective checkpointing uses idle VRAM up to 85% of device memory on shorter runs, requires both `seq_len` and `tokens` to stay within the calibrated envelope, updates state only on `accelerator.sync_gradients` steps, and reverts to full checkpointing near the memory cap.
+The Triton FlashAttention-2 kernel handles unpadded single-document causal rows with `query.shape[2] == key.shape[2]`, bf16 or fp16 inputs, and `head_dim <= 128`. Padded batches, packed multi-document rows, fp32 inputs, and KV-cache decode fall back to FlexAttention or eager attention. Dynamic short convolution falls back to eager above `head_dim` 256. The fused LoRA path covers a frozen `nn.Linear` base with one active adapter and no DoRA, and falls back to PEFT's own forward otherwise.
 
 ## Acknowledgment
 
