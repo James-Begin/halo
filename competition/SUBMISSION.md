@@ -12,38 +12,39 @@
 
 ## What changed and why
 
-We sped up Muse-Glimmer-30B LoRA SFT across the CUDA forward/backward path and memory schedule while keeping losses and micro-batch digests matched to base `71fadc48`.
+We sped up Muse-Glimmer-30B LoRA SFT along the CUDA forward and backward path, without changing what the run trains. Micro-batch digests are identical to the base's, step-1 losses stay inside the base's band, and every optimizer step updates the same 728 parameters. Gradient checkpointing runs as the base runs it. The branch carries a selective checkpointing mode, but it is off unless `HALO_SELECTIVE_GC=1` is set, and it was off for every number on this page.
 
 ### Primary contribution unique to `opt-meta`
 
 - `halo/kernels/fused_muse_glimmer.py` and `halo/models/families/muse_glimmer.py`: fused Triton and CUDA forward patches covering centered `1 + w` RMSNorm, fused centered RMSNorm with residual addition, sigmoid-gated attention output multiplication, native `F.rms_norm`, fused GLU MLP, fused Liger RoPE, contiguous QK norm before transpose, and folding `qk_scale_factor` into attention scaling.
-- `halo/kernels/fused_glu.py` and `halo/kernels/fused_lora.py`: coalesced 4-lane `Philox4x-7r` fused frozen-base PEFT LoRA and 1-pass recompute-GLU `down_proj` backward at `BLOCK=1024`, `num_warps=8`, reaching 2,929 GB/s on H200. Recomputing the GLU output and LoRA dropout mask in one pass cuts saved MLP activation memory from 3.455 to 1.726 GiB per layer on Muse-Glimmer-30B while keeping small launch-bound batches on ATen dropout below 16M and 32M elements.
-- `halo/models/selective_gc.py` and `halo/models/gradient_checkpointing.py`: exact-`attn_bytes` bidirectional 3-tier sub-layer selective checkpointing across `full-skip`, `attn-only`, `mlp-only`, and full checkpointing, calibrated on step 2 with variable `seq_len` and `gradient_accumulation_steps` guards.
+- `halo/kernels/fused_glu.py` and `halo/kernels/fused_lora.py`: coalesced 4-lane `Philox4x-7r` fused frozen-base PEFT LoRA and 1-pass recompute-GLU `down_proj` backward at `BLOCK=1024`, `num_warps=8`, reaching 2,929 GB/s on H200. Recomputing the GLU output and LoRA dropout mask in one pass cuts saved MLP activation memory from 3.455 to 1.726 GiB per layer on Muse-Glimmer-30B while keeping small launch-bound batches on ATen dropout below 16M and 32M elements. The LoRA scale rides in the backward GEMMs' `alpha`, which drops two launches per adapted projection; at the row's scale of 2 the gradients are bit-identical.
 
 ### Shared Halo training-loop code
 
 The following shared files are also present in our other tracks and are credited on `opt-hf`:
 
-- `halo/model_loading/liger/cross_entropy.py`, `halo/optimizers/adamw_bf16.py`, and `halo/trainers/parallelism/grad_clipping.py`: big-chunk fused linear cross-entropy over supervised tokens and Hopper `sm_90` multi-tensor `AdamWBF16` with deferred gradient clipping.
+- `halo/model_loading/liger/cross_entropy.py` and `halo/trainers/sft.py`: big-chunk fused linear cross-entropy over supervised tokens. The gate that picks it unwraps the model once per wrapper instead of once per step.
+- `halo/optimizers/adamw_bf16.py` and `halo/trainers/parallelism/grad_clipping.py`: Hopper `sm_90` multi-tensor `AdamWBF16` with deferred gradient clipping.
+- `halo/models/selective_gc.py` and `halo/models/gradient_checkpointing.py`: sub-layer selective checkpointing, opt-in through `HALO_SELECTIVE_GC=1` and off in every measurement here.
 
 ## Result
 
-Measured on one NVIDIA H200 with 141 GiB memory on Modal Sandboxes against base commit `71fadc48426797d70e9f69a90944587dd86d839a` from clean head commit `a794ca2a5890`. Each side ran 25 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. Geometric mean throughput across the 9 points both sides fit rose from 2,346.5 to 3,873.7 tokens/s/GPU, a gain of 1.6508x or +65.08%. Peak allocated memory stayed between 115.6 and 117.4 GiB across all large points compared to 125.3 GiB on base `seq 4k, batch 5`, and `seq 32k, batch 1` fits on head at 3,242.1 tokens/s/GPU using 115.6 GiB where base OOMs. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `728/728` optimizer parameter updates.
+Measured with `compare.py run muse-glimmer-30b-sft-lora-1gpu` on one NVIDIA H100 80GB HBM3, a Google Cloud `a3-highgpu-1g`. The base is commit `71fadc48426797d70e9f69a90944587dd86d839a` and the head is commit `2eb61539daec`. Each side ran 25 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. The container was set up as a judge would run it: read-only root, clone and model cache, `--network none`, a tmpfs `/tmp` and a fresh `HOME`.
 
-The submitted tip differs from that commit in one training-path change: selective checkpointing in `halo/trainers/distributed_trainer.py` now turns on for single-rank jobs only, where it used to turn on whenever PP, EP and CP were off. Both conditions hold on this one-GPU row, so the submitted tip runs the code path measured here.
+Geometric mean throughput across the 5 points both sides fit rose from 2,056.4 to 2,930.6 tokens/s/GPU, a gain of 1.4251x or +42.51%. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `728/728` optimizer parameter updates. On the 80 GB card the base runs out of memory from `seq 8k, batch 1` up, so those points do not count; the head fits `8k` and `16k` and holds less peak memory than the base at every point both fit.
+
+The submitted tip adds only this page, the manifest and `competition/results/result.json` to that commit.
 
 | Point | Base tok/s/GPU | Head tok/s/GPU | Speedup | Base GiB | Head GiB |
 |---|---:|---:|---:|---:|---:|
-| seq 1k, batch 1 | 1,547.6 | 3,213.5 | 2.077x | 61.1 | 74.3 |
-| seq 1k, batch 16 | 2,606.5 | 3,894.4 | 1.494x | 111.8 | 116.2 |
-| seq 2k, batch 1 | 2,164.1 | 4,281.2 | 1.978x | 64.4 | 87.0 |
-| seq 2k, batch 8 | 2,581.1 | 3,840.3 | 1.488x | 111.8 | 116.2 |
-| seq 4k, batch 1 | 2,406.3 | 4,584.2 | 1.905x | 71.2 | 100.3 |
-| seq 4k, batch 5 | 2,559.7 | 3,659.7 | 1.430x | 125.3 | 116.8 |
-| seq 8k, batch 1 | 2,485.9 | 4,258.3 | 1.713x | 84.7 | 117.4 |
-| seq 8k, batch 2 | 2,522.8 | 3,697.0 | 1.465x | 111.8 | 116.2 |
-| seq 16k, batch 1 | 2,478.3 | 3,614.0 | 1.458x | 111.8 | 117.0 |
-| seq 32k, batch 1 | OOM | 3,242.1 | fits on head only | - | 115.6 |
+| seq 1k, batch 1 | 1,635.6 | 2,146.9 | 1.313x | 61.1 | 59.1 |
+| seq 1k, batch 6 | 2,259.6 | 3,290.0 | 1.456x | 78.0 | 64.0 |
+| seq 2k, batch 1 | 2,001.0 | 2,989.6 | 1.494x | 64.4 | 60.5 |
+| seq 2k, batch 3 | 2,240.8 | 3,251.8 | 1.451x | 78.0 | 64.0 |
+| seq 4k, batch 1 | 2,218.8 | 3,148.2 | 1.419x | 71.2 | 62.5 |
+| seq 8k, batch 1 | OOM | 3,222.3 | not counted | - | 65.7 |
+| seq 16k, batch 1 | OOM | 3,184.1 | not counted | - | 73.8 |
+| seq 32k, batch 1 | OOM | OOM | - | - | - |
 
 ## How to reproduce
 
@@ -51,12 +52,14 @@ The submitted tip differs from that commit in one training-path change: selectiv
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
 ```
 
-Needs one NVIDIA H200 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one launch takes about 2 minutes.
+Needs one NVIDIA H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one launch takes about a minute.
 
 ## Platforms used
 
-- Modal Sandboxes and Volume v2: ran H200 Triton microbenchmarks for coalesced `Philox4x-7r` dropout and fused GLU-down backward, exact-mask fp32 parity tests with max error at or below 2.24e-07, v4 and v5 memory calibration previews, and the official clean-HEAD 3-repeat `compare.py run muse-glimmer-30b-sft-lora-1gpu` benchmark, taking about 3.7 GPU-hours and about $17 of Modal credits.
-- HuggingFace Jobs: ran earlier H200 development sweeps and `cpu-upgrade` `ruff` and `pytest -m cpu` verification runs with 820 passed and 4,195 subtests passed on `a794ca2a`.
+- Google Cloud Compute Engine: one spot `a3-highgpu-1g` (1x H100 80GB) ran the 3-repeat `compare.py run` above, the GPU tests for each kernel change, base-against-head A/B launches and the `torch.profiler` traces behind the launch cuts.
+- Google Cloud Compute Engine: one spot `n2-standard-16` ran the full `pytest -m cpu` suite of the submitted code in the same image.
+- Modal Sandboxes and Volume v2: ran H200 Triton microbenchmarks for coalesced `Philox4x-7r` dropout and fused GLU-down backward, exact-mask fp32 parity tests with max error at or below 2.24e-07, memory calibration previews, and the earlier 3-repeat H200 benchmark, about 3.7 GPU-hours and $17 of Modal credits in all.
+- HuggingFace Jobs: ran earlier H200 development sweeps and `cpu-upgrade` `ruff` and `pytest -m cpu` runs.
 
 ## What it builds on
 
@@ -64,7 +67,7 @@ Halo `71fadc48426797d70e9f69a90944587dd86d839a` and the packages pre-installed i
 
 ## Limits
 
-The Muse Glimmer patches run on CUDA and fall back to upstream Python modules on CPU. Coalesced `Philox4x-7r` recomputation activates on CUDA above launch-bound element thresholds of 16M for linear LoRA and 32M for GLU-down and falls back to ATen dropout below them. Sub-layer selective checkpointing uses idle VRAM up to 85% of device memory with an 88% hard cap and a 10% free-memory floor, gates skipping on both `seq_len` and `tokens`, updates calibration only on `accelerator.sync_gradients` steps, and reverts to full checkpointing near the memory cap.
+The Muse Glimmer patches run on CUDA and fall back to upstream Python modules on CPU. Coalesced `Philox4x-7r` recomputation activates on CUDA above launch-bound element thresholds of 16M for linear LoRA and 32M for GLU-down and falls back to ATen dropout below them. The fused LoRA path covers a frozen `nn.Linear` base with one active adapter and no DoRA, and falls back to PEFT's own forward otherwise.
 
 ## Acknowledgment
 
