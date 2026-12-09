@@ -31,6 +31,8 @@ This branch is our flagship home for optimizations to the Hugging Face library l
 
 All three reference rows were measured on Modal Sandboxes against base commit `71fadc48426797d70e9f69a90944587dd86d839a` from clean head commit `85dd480cd2a8`, with 3 interleaved repeats and one discarded warm-up launch per side.
 
+The submitted tip differs from that commit in three places, none on the path these rows measured. Selective checkpointing in `halo/trainers/distributed_trainer.py` now turns on for single-rank jobs only, which holds on the one-GPU row either way. The C encoder library loads from a memfd when `/tmp` is mounted noexec, and `awkward` became an optional import. Both CPU rows were rerun at the tip on Dec 8 in a `--read-only --tmpfs /tmp` container on 16 pinned AMD EPYC 9R14 CPUs and passed every check, at 66.2x and 15.6x.
+
 ### GPU SFT on 1x NVIDIA H200 (`qwen3-4b-sft-lora-1gpu`)
 
 Geometric mean throughput across all 12 reference points rose from 9,340.2 to 13,296.9 tokens/s/GPU, a gain of 1.4236x or +42.36%, with 12 of 12 points outside noise. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, matched `504/504` optimizer parameter updates, and held peak memory to 111.2-115.7 GiB across all large points. Full dense SFT with `use_liger_kernel: true` was also smoke-tested on H200 at `4096x4` with clean convergence.
