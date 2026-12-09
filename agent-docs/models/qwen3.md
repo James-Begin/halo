@@ -25,9 +25,12 @@ replaces the CUDA forwards:
 - The decoder layer runs `input_layernorm` and `post_attention_layernorm` on torch's fused `F.rms_norm` where the
   module holds no hook and an unsharded weight. At the hidden width it runs as fast as Liger's kernel on the GPU for
   about a third of the host time, and it multiplies the weight before its one rounding, so it lands nearer an fp64
-  norm. The head-width q and k norms keep Liger's kernel, 1.6 to 2.8 times faster than torch's at 4,096 tokens.
-  `kernels/test_qwen3_hidden_norm.py` checks the split. With `HALO_SELECTIVE_GC=1` the layer checkpoints its attention
-  and MLP blocks apart ([Configuration Reference → Environment variables](../reference/configuration-reference.md#environment-variables)).
+  norm. `kernels/test_qwen3_hidden_norm.py` checks the split. With `HALO_SELECTIVE_GC=1` the layer checkpoints its
+  attention and MLP blocks apart ([Configuration Reference → Environment variables](../reference/configuration-reference.md#environment-variables)).
+- The attention runs its head-width q and k norms and RoPE as one Triton launch forward and one backward
+  (`halo/kernels/qk_norm_rope.py`) in place of Liger's three, rounding where Liger's llama-mode norm and RoPE round.
+  It takes the stock forward under a KV cache, a hooked, offset or sharded norm, or a RoPE other than Liger's.
+  `kernels/test_qk_norm_rope.py` checks it against Liger's kernels and an fp64 reference.
 - Without Liger, `Qwen3RMSNorm` and `apply_rotary_pos_emb` run on Liger's kernels all the same.
 
 ### Configs

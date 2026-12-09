@@ -6,6 +6,7 @@ stays on its module."""
 from unittest.mock import patch
 
 import torch
+from liger_kernel.ops.rms_norm import LigerRMSNormFunction
 from liger_kernel.transformers.rms_norm import LigerRMSNorm
 from transformers.models.qwen3 import modeling_qwen3
 
@@ -29,7 +30,7 @@ def _rows(seed: int, shape=(2, 384, HIDDEN)) -> torch.Tensor:
 
 def test_hidden_norm_runs_the_fused_kernel() -> None:
     norm, x = _liger_norm(HIDDEN, 0), _rows(0)
-    with patch.object(LigerRMSNorm, "forward", wraps=LigerRMSNorm.forward) as liger:
+    with patch.object(LigerRMSNormFunction, "apply", wraps=LigerRMSNormFunction.apply) as liger:
         out = qwen3_patch._hidden_norm(norm, x)
     assert liger.call_count == 0
     assert torch.equal(out, torch.nn.functional.rms_norm(x, (HIDDEN,), norm.weight, EPS))
@@ -81,11 +82,11 @@ def test_decoder_layer_routes_only_the_head_width_norms_to_liger() -> None:
     x = _rows(5, (2, 64, 256))
     position_ids = torch.arange(64, device="cuda").expand(2, -1)
     cos, sin = rotary(x, position_ids)
-    with patch.object(LigerRMSNorm, "forward", autospec=True, side_effect=LigerRMSNorm.forward) as liger:
+    with patch.object(LigerRMSNormFunction, "apply", wraps=LigerRMSNormFunction.apply) as liger:
         out = qwen3_patch._decoder_layer_forward(
             layer, x, position_ids=position_ids, position_embeddings=(cos, sin), attention_mask=None
         )
-    widths = sorted(call.args[0].weight.shape[0] for call in liger.call_args_list)
+    widths = sorted(call.args[1].shape[0] for call in liger.call_args_list)
     assert widths == [64, 64], f"Liger ran norms of widths {widths}, not just the q and k norms"
     assert out.shape == x.shape and torch.isfinite(out).all()
 
