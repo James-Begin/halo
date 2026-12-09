@@ -19,7 +19,8 @@ At 1,024 tokens a step is bound by the host: the GPU waits on Python and on the 
 ### Full fine-tuning on one GPU
 
 - `halo/models/attention/fa3_launch.py`: transformers' `flash_attention_3` interface calls `torch.ops.flash_attn_3.fwd` and `bwd` directly from one autograd function, which skips the Python and `torch.library` layers of `flash_attn_interface`. Calls with a mask, softcap, sinks or a paged cache go to transformers' own function. A GPU test holds the output and gradients bit-equal to transformers' under the deterministic backward. At `1024x1` this alone takes a step from 136 to 123 ms.
-- `halo/models/families/qwen3.py`: the decoder layer runs its two hidden-width norms on torch's fused `F.rms_norm`. At width 2,560 it runs as fast as Liger's kernel on the GPU for about a third of the host time, and it multiplies the weight before its one rounding, so it sits nearer an fp64 norm. The q and k norms, 128 wide, keep Liger's kernel, which runs them 1.6 to 2.8 times faster than torch's at 4,096 tokens. This takes `1024x1` from 122 to 111 ms. The MLP runs gate and up into `fused_glu_down_proj`, which recomputes the activation in `down_proj`'s backward instead of saving it.
+- `halo/models/families/qwen3.py`: the decoder layer runs its two hidden-width norms on torch's fused `F.rms_norm`. At width 2,560 it runs as fast as Liger's kernel on the GPU for about a third of the host time, and it multiplies the weight before its one rounding, so it sits nearer an fp64 norm. This takes `1024x1` from 122 to 111 ms. The MLP runs gate and up into `fused_glu_down_proj`, which recomputes the activation in `down_proj`'s backward instead of saving it.
+- `halo/kernels/qk_norm_rope.py`: the attention runs its 128-wide q and k norms and RoPE as one Triton launch forward and one backward, where Liger launched two norms and a RoPE each way. It rounds where Liger's llama-mode norm and RoPE round; a GPU test holds its outputs and gradients to Liger's, and its step-1 loss at `1024x1` equals the base's to three decimals. This takes `1024x1` from 111 to 95 ms.
 - `halo/model_loading/liger/cross_entropy.py` and `halo/trainers/sft.py`: big-chunk fused linear cross-entropy over the supervised tokens only. Liger's in-place Triton kernel runs per logit chunk of up to 1 GiB, so `lm_head.weight` is read once per chunk, and no `[batch, seq, vocab]` logits tensor is built.
 - `halo/optimizers/adamw_bf16.py` and `halo/trainers/parallelism/grad_clipping.py`: `AdamWBF16`'s multi-tensor launch runs on Hopper `sm_90` too, and the clip coefficient goes to the optimizer instead of a separate `_foreach_mul_` pass over the gradients.
 
@@ -38,22 +39,22 @@ At 1,024 tokens a step is bound by the host: the GPU waits on Python and on the 
 
 ### Full fine-tuning on 1x NVIDIA H100 (`qwen3-4b-sft-1gpu`)
 
-Measured with `compare.py run qwen3-4b-sft-1gpu` on one NVIDIA H100 80GB HBM3, a Google Cloud `a3-highgpu-1g`. The base is commit `71fadc48426797d70e9f69a90944587dd86d839a` and the head is commit `c6abfd351717`. Each side ran 100 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. The container was set up as a judge would run it: read-only root, clone and model cache, `--network none`, a tmpfs `/tmp` and a fresh `HOME`.
+Measured with `compare.py run qwen3-4b-sft-1gpu` on one NVIDIA H100 80GB HBM3, a Google Cloud `a3-highgpu-1g`. The base is commit `71fadc48426797d70e9f69a90944587dd86d839a` and the head is commit `3f8e5cd255e4`. Each side ran 100 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. The container was set up as a judge would run it: read-only root, clone and model cache, `--network none`, a tmpfs `/tmp` and a fresh `HOME`.
 
-Geometric mean throughput across the 7 points both sides fit rose from 14,875.2 to 16,380.2 tokens/s/GPU, a gain of 1.1012x or +10.12%, with all 7 points outside noise. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `398/398` optimizer parameter updates. The gain is largest where the host sets the step time, 1.364x at `seq 1k, batch 1`, and 3 to 6% where the GPU does. The base runs out of memory at `seq 16k, batch 1` on the 80 GB card; the head fits it at 75.2 GiB, which does not count, and it holds less peak memory than the base at every point both fit.
+Geometric mean throughput across the 7 points both sides fit rose from 14,891.1 to 17,121.2 tokens/s/GPU, a gain of 1.1498x or +14.98%, with all 7 points outside noise. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `398/398` optimizer parameter updates. The gain is largest where the host sets the step time, 1.587x at `seq 1k, batch 1` and 1.246x at `seq 2k, batch 1`, and 5 to 7% where the GPU does. The base runs out of memory at `seq 16k, batch 1` on the 80 GB card; the head fits it at 75.2 GiB, which does not count, and it holds less peak memory than the base at every point both fit.
 
-The submitted tip adds only documentation, this page, the manifest and `competition/results/result.json` to that commit.
+The submitted tip adds only this page, the manifest and `competition/results/result.json` to that commit. One base launch of the run lost its GPU when the VM's daily apt job reloaded systemd; that launch was rerun and the run resumed from the launches already finished, as `compare.py` allows.
 
 | Point | Base tok/s/GPU | Head tok/s/GPU | Speedup | Base GiB | Head GiB |
 |---|---:|---:|---:|---:|---:|
-| seq 1k, batch 1 | 6,721.6 | 9,167.2 | 1.364x | 31.5 | 30.8 |
-| seq 1k, batch 12 | 20,254.1 | 21,209.6 | 1.047x | 78.4 | 62.7 |
-| seq 2k, batch 1 | 12,819.4 | 14,866.9 | 1.160x | 31.8 | 30.8 |
-| seq 2k, batch 6 | 19,658.6 | 20,533.9 | 1.045x | 78.4 | 62.7 |
-| seq 4k, batch 1 | 16,152.9 | 17,051.7 | 1.056x | 41.1 | 37.8 |
-| seq 4k, batch 3 | 18,419.1 | 19,163.2 | 1.040x | 78.4 | 62.7 |
-| seq 8k, batch 1 | 15,787.9 | 16,313.0 | 1.033x | 59.8 | 50.2 |
-| seq 16k, batch 1 | OOM | 13,981.1 | not counted | - | 75.2 |
+| seq 1k, batch 1 | 6,837.9 | 10,853.4 | 1.587x | 31.5 | 30.8 |
+| seq 1k, batch 12 | 20,316.1 | 21,621.3 | 1.064x | 78.4 | 62.7 |
+| seq 2k, batch 1 | 12,743.9 | 15,879.8 | 1.246x | 31.8 | 30.8 |
+| seq 2k, batch 6 | 19,595.1 | 20,844.9 | 1.064x | 78.4 | 62.7 |
+| seq 4k, batch 1 | 16,103.4 | 17,222.3 | 1.069x | 41.1 | 37.8 |
+| seq 4k, batch 3 | 18,425.9 | 19,485.4 | 1.058x | 78.4 | 62.7 |
+| seq 8k, batch 1 | 15,773.9 | 16,544.2 | 1.049x | 59.8 | 50.2 |
+| seq 16k, batch 1 | OOM | 14,134.5 | not counted | - | 75.2 |
 | seq 32k, batch 1 | OOM | OOM | - | - | - |
 
 ### CPU data processing and tokenization on 16 pinned CPUs
@@ -88,7 +89,7 @@ Halo `71fadc48426797d70e9f69a90944587dd86d839a` and the packages pre-installed i
 
 ## Limits
 
-The direct FA3 launch covers bf16 and fp16 calls with matching query and value head dims and no mask, softcap, sinks or paged cache, outside `torch.compile`; every other call runs transformers' FA3 function. The hidden-width norms take torch's kernel only for a Qwen3 or Liger RMSNorm on CUDA with no forward hook and a plain weight of the input's dtype; a sharded or hooked norm keeps its module. The fused GLU path covers a plain CUDA `nn.Linear` or frozen-base LoRA `down_proj`. The C BPE encoder covers Hugging Face byte-level BPE tokenizers whose pre-tokenizer and merge table it verifies, and falls back to the stock tokenizer otherwise.
+The direct FA3 launch covers bf16 and fp16 calls with matching query and value head dims and no mask, softcap, sinks or paged cache, outside `torch.compile`; every other call runs transformers' FA3 function. The hidden-width norms take torch's kernel only for a llama-mode Qwen3 or Liger RMSNorm on CUDA with no forward hook and a plain weight of the input's dtype; a sharded or hooked norm keeps its module. The fused q/k norm and RoPE needs the same of both head norms, Liger's RoPE and no KV cache; any other attention call runs the stock forward. The fused GLU path covers a plain CUDA `nn.Linear` or frozen-base LoRA `down_proj`. The C BPE encoder covers Hugging Face byte-level BPE tokenizers whose pre-tokenizer and merge table it verifies, and falls back to the stock tokenizer otherwise.
 
 ## Acknowledgment
 

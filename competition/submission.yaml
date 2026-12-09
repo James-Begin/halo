@@ -39,8 +39,9 @@ description: >-
   updates matched to base 71fadc48: (1) transformers' flash_attention_3 interface calls torch.ops.flash_attn_3 fwd and
   bwd directly from one autograd function (halo/models/attention/fa3_launch.py), skipping flash_attn_interface's
   Python and torch.library layers; (2) the dense Qwen3 decoder layer (halo/models/families/qwen3.py) runs its two
-  hidden-width norms on torch's fused F.rms_norm, keeps Liger's kernel for the 128-wide q and k norms, and recomputes
-  the SwiGLU activation in down_proj's backward instead of saving it; (3) big-chunk fused linear cross-entropy over
+  hidden-width norms on torch's fused F.rms_norm, runs its 128-wide q and k norms and RoPE as one Triton launch each
+  way (halo/kernels/qk_norm_rope.py), and recomputes the SwiGLU activation in down_proj's backward instead of saving
+  it; (3) big-chunk fused linear cross-entropy over
   supervised tokens only, reading lm_head once per chunk with no [batch, seq, vocab] logits; and (4) AdamWBF16's
   multi-tensor launch on sm_90 with the clip coefficient folded into the step. Gradient checkpointing runs as the row
   configures it (off); the branch's selective checkpointing is opt-in (HALO_SELECTIVE_GC=1) and was off for every
@@ -83,10 +84,10 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 14875.2
-  value: 16380.2
+  baseline: 14891.1
+  value: 17121.2
   conditions: 'reference row qwen3-4b-sft-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded warm-up
-    launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 1.1012 (+10.12%):
+    launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 1.1498 (+14.98%):
     the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 16k, batch 1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch
     1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and head. Checks passed
@@ -95,19 +96,19 @@ result:
     batch that fits (6) 78.4/62.7; seq 4k, batch 1 41.1/37.8; seq 4k, largest batch that fits (3) 78.4/62.7; seq 8k, batch
     1 59.8/50.2; seq 8k, largest batch that fits (1) 59.8/50.2; seq 16k, batch 1 -/75.2; seq 16k, largest batch that fits
     (1) -/75.2; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step
-    1, base/head: seq 1k, batch 1 22.0/22.6; seq 1k, largest batch that fits (12) 22.4/22.8; seq 2k, batch 1 22.1/22.8; seq
-    2k, largest batch that fits (6) 22.4/22.9; seq 4k, batch 1 21.9/22.5; seq 4k, largest batch that fits (3) 22.7/23.1; seq
-    8k, batch 1 22.3/22.8; seq 8k, largest batch that fits (1) 22.3/22.8; seq 16k, batch 1 -/23.2; seq 16k, largest batch
-    that fits (1) -/23.2; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the
-    start of the measured window, base/head: seq 1k, batch 1 22.6/23.1; seq 1k, largest batch that fits (12) 24.8/25.1; seq
-    2k, batch 1 22.7/23.4; seq 2k, largest batch that fits (6) 24.9/25.3; seq 4k, batch 1 23.0/23.5; seq 4k, largest batch
-    that fits (3) 25.3/25.7; seq 8k, batch 1 24.4/24.8; seq 8k, largest batch that fits (1) 24.4/24.8; seq 16k, batch 1 -/27.9;
-    seq 16k, largest batch that fits (1) -/27.9; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient
-    norm, the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 49.8 (49.8 to 49.8)/49.9;
-    seq 1k, largest batch that fits (12) 28.5 (28.5 to 28.5)/28.3; seq 2k, batch 1 40.2 (40.2 to 40.5)/40.4; seq 2k, largest
-    batch that fits (6) 25.8 (25.8 to 25.8)/25.4; seq 4k, batch 1 25.5 (25.5 to 25.5)/25.4; seq 4k, largest batch that fits
-    (3) 23.9 (23.9 to 23.9)/23.6; seq 8k, batch 1 19.2 (19.2 to 19.2)/19.1; seq 8k, largest batch that fits (1) 19.2 (19.2
-    to 19.2)/19.1; seq 16k, batch 1 - (- to -)/18.4; seq 16k, largest batch that fits (1) - (- to -)/18.4; seq 32k, batch
+    1, base/head: seq 1k, batch 1 22.1/22.6; seq 1k, largest batch that fits (12) 22.5/23.1; seq 2k, batch 1 22.3/22.8; seq
+    2k, largest batch that fits (6) 22.8/23.3; seq 4k, batch 1 22.3/22.9; seq 4k, largest batch that fits (3) 22.8/23.2; seq
+    8k, batch 1 22.7/23.0; seq 8k, largest batch that fits (1) 22.7/23.0; seq 16k, batch 1 -/23.9; seq 16k, largest batch
+    that fits (1) -/23.9; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the
+    start of the measured window, base/head: seq 1k, batch 1 22.8/23.0; seq 1k, largest batch that fits (12) 24.9/25.4; seq
+    2k, batch 1 22.9/23.3; seq 2k, largest batch that fits (6) 25.3/25.7; seq 4k, batch 1 23.4/23.9; seq 4k, largest batch
+    that fits (3) 25.4/25.7; seq 8k, batch 1 24.8/25.0; seq 8k, largest batch that fits (1) 24.8/25.0; seq 16k, batch 1 -/28.5;
+    seq 16k, largest batch that fits (1) -/28.5; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient
+    norm, the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 49.8 (49.8 to 49.8)/49.7;
+    seq 1k, largest batch that fits (12) 28.5 (28.5 to 28.5)/28.4; seq 2k, batch 1 40.2 (40.2 to 40.2)/40.3; seq 2k, largest
+    batch that fits (6) 25.8 (25.8 to 25.8)/25.5; seq 4k, batch 1 25.5 (25.5 to 25.5)/25.4; seq 4k, largest batch that fits
+    (3) 23.9 (23.9 to 23.9)/23.7; seq 8k, batch 1 19.2 (19.2 to 19.2)/19.1; seq 8k, largest batch that fits (1) 19.2 (19.2
+    to 19.2)/19.1; seq 16k, batch 1 - (- to -)/18.5; seq 16k, largest batch that fits (1) - (- to -)/18.5; seq 32k, batch
     1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the fewest
     parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer steps
     matched the first base repeat''s: seq 1k, batch 1 398/398, as the first base repeat; seq 1k, largest batch that fits (12)
@@ -117,29 +118,29 @@ result:
     (1) 398/398, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 6721.6
-    value: 9167.2
+    baseline: 6837.9
+    value: 10853.4
   - label: seq 1k, largest batch that fits (12)
-    baseline: 20254.1
-    value: 21209.6
+    baseline: 20316.1
+    value: 21621.3
   - label: seq 2k, batch 1
-    baseline: 12819.4
-    value: 14866.9
+    baseline: 12743.9
+    value: 15879.8
   - label: seq 2k, largest batch that fits (6)
-    baseline: 19658.6
-    value: 20533.9
+    baseline: 19595.1
+    value: 20844.9
   - label: seq 4k, batch 1
-    baseline: 16152.9
-    value: 17051.7
+    baseline: 16103.4
+    value: 17222.3
   - label: seq 4k, largest batch that fits (3)
-    baseline: 18419.1
-    value: 19163.2
+    baseline: 18425.9
+    value: 19485.4
   - label: seq 8k, batch 1
-    baseline: 15787.9
-    value: 16313.0
+    baseline: 15773.9
+    value: 16544.2
   - label: seq 8k, largest batch that fits (1)
-    baseline: 15787.9
-    value: 16313.0
+    baseline: 15773.9
+    value: 16544.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -217,8 +218,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json", "competition/results/data-processing-result.json", "competition/results/tokenization-result.json"]
 agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Antigravity", model: "Claude Opus 5.5"}, {name: "Claude Code", model: "Claude Opus 5.5"}]
-notes: "Measured on 1x NVIDIA H100 80GB HBM3 (Google Cloud a3-highgpu-1g) in a judge-style container (read-only root, clone and model cache, --network none) with public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48 at head c6abfd35. All 7 points both sides fit passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 1.1012x, +10.12%, 7/7 outside noise, 398/398 optimizer updates matched); 1.364x at seq 1k batch 1, where the host sets the step time. The base runs out of memory from seq 16k up on 80 GB; the head fits 16k (not counted). CPU rows (16 pinned CPUs on Modal, head 85dd480c): data-processing 42.63x and tokenization 12.62x with bit-identical batch digests."
-limitations: "The direct FA3 launch covers bf16/fp16 calls with matching query and value head dims and no mask, softcap, sinks or paged cache, outside torch.compile; every other call runs transformers' FA3 function. The hidden-width norms take torch's kernel only for a Qwen3 or Liger RMSNorm on CUDA with no forward hook and a plain weight of the input's dtype. The fused GLU path covers a plain CUDA nn.Linear or frozen-base LoRA down_proj. The C BPE encoder covers Hugging Face byte-level BPE tokenizers whose pre-tokenizer and merge table it verifies, and falls back to the stock tokenizer otherwise."
+notes: "Measured on 1x NVIDIA H100 80GB HBM3 (Google Cloud a3-highgpu-1g) in a judge-style container (read-only root, clone and model cache, --network none) with public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48 at head 3f8e5cd2. All 7 points both sides fit passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 1.1498x, +14.98%, 7/7 outside noise, 398/398 optimizer updates matched); 1.587x at seq 1k batch 1, where the host sets the step time. The base runs out of memory from seq 16k up on 80 GB; the head fits 16k (not counted). CPU rows (16 pinned CPUs on Modal, head 85dd480c): data-processing 42.63x and tokenization 12.62x with bit-identical batch digests."
+limitations: "The direct FA3 launch covers bf16/fp16 calls with matching query and value head dims and no mask, softcap, sinks or paged cache, outside torch.compile; every other call runs transformers' FA3 function. The hidden-width norms take torch's kernel only for a Qwen3 or Liger RMSNorm on CUDA with no forward hook and a plain weight of the input's dtype; the fused q/k norm and RoPE needs the same of both head norms, Liger's RoPE and no KV cache, and any other attention call runs the stock forward. The fused GLU path covers a plain CUDA nn.Linear or frozen-base LoRA down_proj. The C BPE encoder covers Hugging Face byte-level BPE tokenizers whose pre-tokenizer and merge table it verifies, and falls back to the stock tokenizer otherwise."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
