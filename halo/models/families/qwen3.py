@@ -1,6 +1,6 @@
 """Fused CUDA forward patches for dense Qwen3: recompute-GLU ``down_proj`` (for both native ``Qwen3MLP`` and
-``LigerSwiGLUMLP``), bidirectional sub-layer selective GC, and native Liger RMSNorm/RoPE when Liger has not already
-replaced them."""
+``LigerSwiGLUMLP``), bidirectional sub-layer selective GC, torch's fused kernel for the decoder layer's hidden-width
+norms, and native Liger RMSNorm/RoPE when Liger has not already replaced them."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import torch
 import transformers.models.qwen3.modeling_qwen3 as qwen3_modeling
 from liger_kernel.ops.rms_norm import LigerRMSNormFunction
 from liger_kernel.ops.rope import LigerRopeFunction
+from liger_kernel.transformers.rms_norm import LigerRMSNorm
 from liger_kernel.transformers.swiglu import LigerSwiGLUMLP
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
@@ -26,6 +27,8 @@ _UPSTREAM_MLP_FORWARD = qwen3_modeling.Qwen3MLP.forward
 _UPSTREAM_LIGER_SWIGLU_FORWARD = LigerSwiGLUMLP.forward
 _UPSTREAM_APPLY_ROPE = qwen3_modeling.apply_rotary_pos_emb
 _UPSTREAM_DECODER_LAYER_FORWARD = qwen3_modeling.Qwen3DecoderLayer.forward
+# The norm classes a Qwen3 decoder layer holds, before and after upstream Liger swaps its own in.
+_RMS_NORM_CLASSES = (qwen3_modeling.Qwen3RMSNorm, LigerRMSNorm)
 
 
 def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -66,6 +69,24 @@ def _apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     return _UPSTREAM_APPLY_ROPE(q, k, cos, sin, position_ids=position_ids, unsqueeze_dim=unsqueeze_dim)
 
 
+def _hidden_norm(norm: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``norm(hidden_states)`` for a hidden-width norm, on torch's fused kernel where the module adds nothing to it (no
+    hook, no sharded weight). That kernel multiplies the weight in fp32 before its one rounding, where Qwen3's norm and
+    Liger's llama mode round the normalized activations first, so it lands nearer an fp64 norm. At this width it runs
+    as fast on the GPU as Liger's for a third of the host time; the head-width q and k norms keep their modules, whose
+    Liger block kernel runs them faster than torch's."""
+    weight = getattr(norm, "weight", None)
+    if (
+        hidden_states.is_cuda
+        and isinstance(norm, _RMS_NORM_CLASSES)
+        and not (norm._forward_hooks or norm._forward_pre_hooks)
+        and type(weight) in (torch.Tensor, torch.nn.Parameter)
+        and weight.dtype == hidden_states.dtype
+    ):
+        return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, norm.variance_epsilon)
+    return norm(hidden_states)
+
+
 @takes_legacy_cache_names
 def _decoder_layer_forward(
     self,
@@ -78,7 +99,7 @@ def _decoder_layer_forward(
     **kwargs,
 ) -> torch.Tensor:
     def _attn_block(inp: torch.Tensor) -> torch.Tensor:
-        normed = self.input_layernorm(inp)
+        normed = _hidden_norm(self.input_layernorm, inp)
         attn_out, _ = self.self_attn(
             hidden_states=normed,
             attention_mask=attention_mask,
@@ -92,7 +113,7 @@ def _decoder_layer_forward(
 
     hidden_states = run_attn_block_with_selective_gc(self, hidden_states, _attn_block)
     residual = hidden_states
-    hidden_states = self.post_attention_layernorm(hidden_states)
+    hidden_states = _hidden_norm(self.post_attention_layernorm, hidden_states)
     hidden_states = self.mlp(hidden_states)
     return residual + hidden_states
 

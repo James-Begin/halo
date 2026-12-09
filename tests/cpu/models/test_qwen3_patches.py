@@ -68,5 +68,19 @@ def test_qwen3_rope_patch_falls_back_to_upstream_on_cpu():
     torch.testing.assert_close(ak, ek)
 
 
+def test_hidden_norm_stays_on_the_module_off_cuda():
+    norm = qwen3_modeling.Qwen3RMSNorm(16)
+    x = torch.randn(2, 4, 16)
+    with patch.object(qwen3_modeling.Qwen3RMSNorm, "forward", autospec=True, return_value=x) as forward:
+        assert qwen3_patch._hidden_norm(norm, x) is x
+    assert forward.call_count == 1
+
+
+def test_hidden_norm_leaves_other_modules_to_their_forward():
+    identity = torch.nn.Identity()
+    x = torch.randn(2, 4, 16)
+    assert qwen3_patch._hidden_norm(identity, x) is x
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
