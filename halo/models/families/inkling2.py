@@ -1,6 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, the block and message attention residuals as plain matmuls, and Mini's
+decoder layers with their norms, casts and residual adds in the kernels on CUDA."""
 
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from halo.kernels.fused_inkling2 import (
     fused_gated_sigmoid_mul,
     fused_l2_clip,
     fused_l2_clip_applies,
+    fused_rms_norm,
     fused_short_conv,
     fused_tanh_mix,
 )
@@ -43,6 +45,8 @@ _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
 # Set on the forward's ``position_ids``: the log scale's per-position factor, keyed by its two constants.
 _LOG_SCALE_ATTR = "_inkling2_log_scale"
+# Widest hidden size the one-row-per-program norm kernels take.
+_FUSED_ROW_MAX_WIDTH = 8192
 
 
 def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -105,7 +109,7 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
-    if hidden_states.is_cuda and hidden_states.shape[-1] <= 8192:
+    if hidden_states.is_cuda and hidden_states.shape[-1] <= _FUSED_ROW_MAX_WIDTH:
         gate_hidden = fused_dual_rms_norm_cat(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
         gate_hidden = self.down_proj(gate_hidden)
         fg_in = gate_hidden.to(self.forget_gate_proj.weight.dtype)
@@ -390,11 +394,177 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
+def _norm_to(norm: nn.Module, hidden_states: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """``norm(hidden_states).to(dtype)``, the cast written by the norm's kernel."""
+    return fused_rms_norm(hidden_states, norm.weight, norm.variance_epsilon, dtype)
+
+
+def _output_convolution(
+    convolution: nn.Module, hidden_states: torch.Tensor, addend: torch.Tensor | None, dtype: torch.dtype
+) -> torch.Tensor:
+    """``(convolution(hidden_states).float() + addend).to(dtype)``, or ``convolution(hidden_states).to(dtype)`` without
+    an addend, in one kernel each way."""
+    weight = convolution.conv1d.weight.squeeze(1)
+    return fused_short_conv(hidden_states, weight, convolution.conv_kernel_size, addend, dtype)
+
+
+def _fuses_decoder_layer(layer, hidden_states: torch.Tensor, cache, conv_mask, kwargs: dict) -> bool:
+    """Whether :func:`_fused_decoder_layer` covers this call: a CUDA forward without a KV cache, padding mask or
+    document start inside the taps of the layer's two output convolutions, which take the fused path."""
+    if not hidden_states.is_cuda or cache is not None or conv_mask is not None or kwargs.get("seq_idx") is not None:
+        return False
+    if hidden_states.shape[-1] > _FUSED_ROW_MAX_WIDTH:
+        return False
+    return all(
+        convolution.conv1d.bias is None and not _layer_crossing_taps(convolution, hidden_states)
+        for convolution in (layer.post_attention_convolution, layer.post_mlp_convolution)
+    )
+
+
+def _fused_decoder_layer(layer, hidden_states, block_states, messages, attention_mask, relative_distance, kwargs):
+    """Upstream's Inkling-2-Mini decoder layer, any of its four, with the glue in the kernels: each input norm writes the
+    attention's dtype, the attention's output convolution adds the block residual in fp32 and the MLP's adds the fp32
+    residual and writes the layer's dtype, each rounding where upstream's casts round."""
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    full = hasattr(layer, "q_input_layernorm")
+    inputs = (hidden_states,) if layer.attention_input is None else layer.attention_input(block_states, hidden_states)
+    if full:
+        norms = (layer.q_input_layernorm, layer.k_input_layernorm, layer.v_input_layernorm)
+        inputs = inputs * 3 if len(inputs) == 1 else inputs
+    else:
+        norms = (layer.input_layernorm,) * 3
+        inputs = inputs[:1] * 3
+    mlp_message = None
+    if messages is not None:
+        query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+        gates = (layer.q_message_gate, layer.k_message_gate, layer.v_message_gate)
+        messages_in = (query_message, key_message, value_message)
+        inputs = tuple(gate(x, message) for gate, x, message in zip(gates, inputs, messages_in, strict=True))
+    if full or messages is not None:
+        query, key, value = (_norm_to(norm, x, dtype) for norm, x in zip(norms, inputs, strict=True))
+    else:
+        query = key = value = _norm_to(layer.input_layernorm, inputs[0], dtype)
+    attention, _ = layer.self_attn(
+        hidden_states=query,
+        key_hidden_states=key,
+        value_hidden_states=value,
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=None,
+        cache=None,
+        **kwargs,
+    )
+    boundary = layer.is_block_boundary
+    residual = _output_convolution(
+        layer.post_attention_convolution, attention, None if boundary else block_residual, torch.float32
+    )
+    if boundary:
+        block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+    hidden_states = layer.mlp_input(block_states, residual)[0]
+    if mlp_message is not None:
+        hidden_states = layer.mlp_message_gate(hidden_states, mlp_message)
+    hidden_states = layer.mlp(_norm_to(layer.post_attention_layernorm, hidden_states, dtype))
+    return _output_convolution(layer.post_mlp_convolution, hidden_states, residual, dtype)
+
+
+def _mini_layer_forward(upstream):
+    """An Inkling-2-Mini layer outside the loop: :func:`_fused_decoder_layer` where it applies, else upstream."""
+
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        hidden_states,
+        block_states,
+        attention_mask=None,
+        relative_distance=None,
+        conv_mask=None,
+        cache=None,
+        **kwargs,
+    ):
+        if _fuses_decoder_layer(self, hidden_states, cache, conv_mask, kwargs):
+            return _fused_decoder_layer(
+                self, hidden_states, block_states, None, attention_mask, relative_distance, kwargs
+            )
+        return upstream(
+            self, hidden_states, block_states, attention_mask, relative_distance, conv_mask, cache, **kwargs
+        )
+
+    return forward
+
+
+def _mini_loop_layer_forward(upstream):
+    """An Inkling-2-Mini loop layer: :func:`_fused_decoder_layer` where it applies, else upstream."""
+
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        hidden_states,
+        block_states,
+        messages=None,
+        attention_mask=None,
+        relative_distance=None,
+        conv_mask=None,
+        cache=None,
+        cache_offset=0,
+        **kwargs,
+    ):
+        if _fuses_decoder_layer(self, hidden_states, cache, conv_mask, kwargs):
+            return _fused_decoder_layer(
+                self, hidden_states, block_states, messages, attention_mask, relative_distance, kwargs
+            )
+        return upstream(
+            self,
+            hidden_states,
+            block_states,
+            messages,
+            attention_mask,
+            relative_distance,
+            conv_mask,
+            cache,
+            cache_offset,
+            **kwargs,
+        )
+
+    return forward
+
+
+_LAYER_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "block_states",
+    "attention_mask",
+    "relative_distance",
+    "conv_mask",
+    "cache",
+    "kwargs",
+)
+_LOOP_LAYER_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "block_states",
+    "messages",
+    "attention_mask",
+    "relative_distance",
+    "conv_mask",
+    "cache",
+    "cache_offset",
+    "kwargs",
+)
+# Inkling-2-Mini's decoder layers: the fused forward written for each and the upstream parameters it assumes.
+_MINI_FUSED_LAYERS = {
+    "SlidingDecoderLayer": (_mini_layer_forward, _LAYER_PARAMETERS),
+    "FullDecoderLayer": (_mini_layer_forward, _LAYER_PARAMETERS),
+    "SlidingLoopDecoderLayer": (_mini_loop_layer_forward, _LOOP_LAYER_PARAMETERS),
+    "FullLoopDecoderLayer": (_mini_loop_layer_forward, _LOOP_LAYER_PARAMETERS),
+}
+
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
-def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
-    """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
+def _patch_module(modeling, prefix: str, decoder_layers: dict[str, tuple | None]) -> None:
+    """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``);
+    ``decoder_layers`` maps each decoder layer to its fused forward and the parameters that assumes, or None."""
 
     def cls(name: str):
         return getattr(modeling, f"{prefix}{name}")
@@ -441,6 +611,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(
         upstream["log_scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
     )
+    for name, fused in decoder_layers.items():
+        if fused is not None:
+            verify_upstream_parameters(cls(name).forward, fused[1], fused[0].__name__)
     patch_layer_forward(router, _router_forward)
     patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
     patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
@@ -457,14 +630,15 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
-    for name in decoder_layers:
+    for name, fused in decoder_layers.items():
         layer = cls(name)
-        patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+        forward = layer.forward if fused is None else fused[0](layer.forward)
+        patch_layer_forward(layer, _decoder_layer_forward(forward))
 
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
-    _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
+    _patch_module(inkling2_modeling, "Inkling2", {"SlidingDecoderLayer": None, "FullDecoderLayer": None})
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
     if message_residual.forward is not _message_attention_residual_forward:
@@ -474,11 +648,7 @@ def apply_inkling2_patches() -> None:
             "_message_attention_residual_forward",
         )
         verify_upstream_parameters(message_gate.forward, ("self", "hidden_states", "message"), "_message_gate_forward")
-    _patch_module(
-        inkling2_loop_modeling,
-        "Inkling2Loop",
-        ("SlidingDecoderLayer", "FullDecoderLayer", "SlidingLoopDecoderLayer", "FullLoopDecoderLayer"),
-    )
+    _patch_module(inkling2_loop_modeling, "Inkling2Loop", _MINI_FUSED_LAYERS)
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
