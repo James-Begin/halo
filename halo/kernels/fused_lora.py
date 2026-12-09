@@ -43,6 +43,11 @@ def _cast_to(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return tensor if tensor.dtype == dtype else tensor.to(dtype)
 
 
+def _scaled_mm(a: torch.Tensor, b: torch.Tensor, scaling: float) -> torch.Tensor:
+    """``scaling * (a @ b)``, scaled in the GEMM's epilogue; ``beta=0`` never reads the empty output."""
+    return a.new_empty((a.shape[0], b.shape[1])).addmm_(a, b, beta=0.0, alpha=scaling)
+
+
 def _next_dropout_seed() -> int:
     """CPU-side deterministic seed (zero host-device sync, replayed identically by ``torch.utils.checkpoint``)."""
     return int(torch.randint(0, (1 << 31) - 1, (), dtype=torch.int64))
@@ -168,29 +173,26 @@ class _FusedFrozenBaseLoRA(torch.autograd.Function):
         a_w = _cast_to(lora_a_w, dtype)
         b_w = _cast_to(lora_b_w, dtype)
         dh = torch.mm(dy2d, b_w)
-        dh.mul_(scaling)
         d_lora_b = None
         if ctx.needs_input_grad[4]:
-            d_lora_b = torch.mm(dy2d.t(), h)
-            d_lora_b.mul_(scaling)
-            d_lora_b = _cast_to(d_lora_b, lora_b_w.dtype)
+            d_lora_b = _cast_to(_scaled_mm(dy2d.t(), h, scaling), lora_b_w.dtype)
         d_lora_a = None
         if ctx.needs_input_grad[3]:
             if p > 0.0:
                 x_drop = _philox_dropout(x2d, p, seed, inplace=False)
-                d_lora_a = _cast_to(torch.mm(dh.t(), x_drop), lora_a_w.dtype)
+                d_lora_a = _cast_to(_scaled_mm(dh.t(), x_drop, scaling), lora_a_w.dtype)
                 del x_drop
             else:
-                d_lora_a = _cast_to(torch.mm(dh.t(), x2d), lora_a_w.dtype)
+                d_lora_a = _cast_to(_scaled_mm(dh.t(), x2d, scaling), lora_a_w.dtype)
         dx = None
         if ctx.needs_input_grad[0]:
             dx = torch.mm(dy2d, base_w)
             if p > 0.0:
-                dx_lora = torch.mm(dh, a_w)
+                dx_lora = _scaled_mm(dh, a_w, scaling)
                 _philox_dropout_add_(dx, dx_lora, p, seed)
                 del dx_lora
             else:
-                dx.addmm_(dh, a_w)
+                dx.addmm_(dh, a_w, alpha=scaling)
             dx = dx.view(ctx.shape)
         return dx, None, None, d_lora_a, d_lora_b, None, None
 
@@ -273,15 +275,12 @@ class _FusedFrozenBaseLoRADropout(torch.autograd.Function):
         a_w = _cast_to(lora_a_w, dtype)
         b_w = _cast_to(lora_b_w, dtype)
         dh = torch.mm(dy2d, b_w)
-        dh.mul_(scaling)
         d_lora_b = None
         if ctx.needs_input_grad[5]:
-            d_lora_b = torch.mm(dy2d.t(), h)
-            d_lora_b.mul_(scaling)
-            d_lora_b = _cast_to(d_lora_b, lora_b_w.dtype)
-        d_lora_a = _cast_to(torch.mm(dh.t(), x_drop2d), lora_a_w.dtype) if ctx.needs_input_grad[4] else None
+            d_lora_b = _cast_to(_scaled_mm(dy2d.t(), h, scaling), lora_b_w.dtype)
+        d_lora_a = _cast_to(_scaled_mm(dh.t(), x_drop2d, scaling), lora_a_w.dtype) if ctx.needs_input_grad[4] else None
         dx_base = torch.mm(dy2d, base_w).view(ctx.shape) if ctx.needs_input_grad[0] else None
-        dx_drop = torch.mm(dh, a_w).view(ctx.shape) if ctx.needs_input_grad[1] else None
+        dx_drop = _scaled_mm(dh, a_w, scaling).view(ctx.shape) if ctx.needs_input_grad[1] else None
         return dx_base, dx_drop, None, None, d_lora_a, d_lora_b, None
 
 
@@ -355,12 +354,9 @@ class _FusedGLUDownProjLoRA(torch.autograd.Function):
         a_w = _cast_to(lora_a_w, dtype)
         b_w = _cast_to(lora_b_w, dtype)
         dh = torch.mm(dy2d, b_w)
-        dh.mul_(scaling)
         d_lora_b = None
         if ctx.needs_input_grad[5]:
-            d_lora_b = torch.mm(dy2d.t(), h)
-            d_lora_b.mul_(scaling)
-            d_lora_b = _cast_to(d_lora_b, lora_b_w.dtype)
+            d_lora_b = _cast_to(_scaled_mm(dy2d.t(), h, scaling), lora_b_w.dtype)
         need_dgate, need_dup = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         need_d_lora_a = ctx.needs_input_grad[4]
         dgate = dup = d_lora_a = None
@@ -368,9 +364,9 @@ class _FusedGLUDownProjLoRA(torch.autograd.Function):
             d_act = torch.mm(dy2d, base_w)
             d_act_lora = None
             if p > 0.0:
-                d_act_lora = torch.mm(dh, a_w)
+                d_act_lora = _scaled_mm(dh, a_w, scaling)
             else:
-                d_act.addmm_(dh, a_w)
+                d_act.addmm_(dh, a_w, alpha=scaling)
             dgate_buf = torch.empty_like(gate2d)
             dup_buf = torch.empty_like(up2d)
             _glu_backward_fused_lora_drop(
@@ -389,7 +385,7 @@ class _FusedGLUDownProjLoRA(torch.autograd.Function):
                 del d_act_lora
             if need_d_lora_a:
                 # ``_glu_backward_fused_lora_drop`` overwrote ``d_act`` in place with the recomputed dropped activation.
-                d_lora_a = _cast_to(torch.mm(dh.t(), d_act), lora_a_w.dtype)
+                d_lora_a = _cast_to(_scaled_mm(dh.t(), d_act, scaling), lora_a_w.dtype)
             del d_act
             if need_dgate:
                 dgate = dgate_buf.view(ctx.shape)
@@ -399,7 +395,7 @@ class _FusedGLUDownProjLoRA(torch.autograd.Function):
             act = _glu_forward(gate2d, up2d, combine)
             if p > 0.0:
                 _philox_dropout(act, p, seed, inplace=True)
-            d_lora_a = _cast_to(torch.mm(dh.t(), act), lora_a_w.dtype)
+            d_lora_a = _cast_to(_scaled_mm(dh.t(), act, scaling), lora_a_w.dtype)
             del act
         return dgate, dup, None, None, d_lora_a, d_lora_b, None, None, None
 
