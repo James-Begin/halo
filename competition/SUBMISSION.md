@@ -35,11 +35,11 @@ this path.
 Rows per second over the pinned FineWeb-Edu sample with 4,096-token BFD packing on 16 pinned CPUs, CPU only, 3
 interleaved cold repeats per side after one discarded warm-up, deterministic with no seed, against base `71fadc48`:
 
-- AMD EPYC 9R14 on AWS `c7a.8xlarge`: 3281.9 rows/s on base, 212766.0 rows/s with the change, gain 64.8298. Every kit
+- AMD EPYC 9R14 on AWS `c7a.8xlarge`: 3286.3 rows/s on base, 214592.3 rows/s with the change, gain 65.2983. Every kit
   check passed: `inputs`, `batch_digests`, `cold_launches`, and `whole_launch`.
 - Intel Xeon Platinum 8488C on AWS `c7i.8xlarge`, 3-repeat: 3460.8 rows/s on base, 195312.5 rows/s with the change,
   56.44x gain, exact batch digest match.
-- Companion tokenization row `gpt-oss-20b-tokenization-cpu16`: 3754775.5 to 49649575.8 tok/s, gain 13.2230 across 3 repeats on AMD `c7a.8xlarge`;
+- Companion tokenization row `gpt-oss-20b-tokenization-cpu16`: 3727460.0 to 49566997.7 tok/s, gain 13.2978 across 3 repeats on AMD `c7a.8xlarge`;
   3835337.0 to 39943028.3 tok/s, 10.41x gain, 1-repeat on Intel `c7i.8xlarge`.
 - Across all 8 kit models on this codebase: 51.19x to 67.68x on `data-processing-cpu16` and 8.48x to 15.54x on
   `tokenization-cpu16` on AMD `c7a`, and 44.27x to 56.44x and 7.54x to 12.14x on Intel `c7i`. Audits found 0 token-ID
