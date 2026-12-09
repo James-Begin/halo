@@ -988,3 +988,168 @@ def fused_gated_sigmoid_mul(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor
     if x.is_cuda and x.shape == gate.shape:
         return _GatedSigmoidMul.apply(x, gate)
     return (x.float() * torch.sigmoid(gate.float())).to(x.dtype)
+
+
+# ---- L2 clips of the query, key and relative-position states ----
+
+# Elements per program: rows of one head vector each.
+_L2_CLIP_BLOCK = 2048
+_L2_CLIP_MAX_DIM = 1024
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _l2_clip_fwd_kernel(
+    x_ptr,
+    scale_ptr,
+    tau_ptr,
+    out_ptr,
+    n_rows,
+    heads,
+    threshold,
+    DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+    HAS_TAU: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
+    cols = tl.arange(0, BLOCK_D)
+    row_mask = rows < n_rows
+    mask = row_mask[:, None] & (cols < DIM)[None, :]
+    offsets = rows[:, None] * DIM + cols[None, :]
+    y = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    if HAS_SCALE:
+        y = y * tl.load(scale_ptr + (rows % heads)[:, None] * DIM + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    norm = tl.sqrt_rn(tl.sum(y * y, axis=1))
+    # As upstream's ``threshold / t``, which torch runs as ``t.reciprocal() * threshold``.
+    factor = tl.minimum(tl.math.div_rn(tl.full(norm.shape, 1.0, tl.float32), norm + 1e-6) * threshold, 1.0)
+    out = y * factor[:, None]
+    if HAS_TAU:
+        # Upstream rounds the clipped states to the run dtype before the log scale multiplies them.
+        tau = tl.load(tau_ptr + rows // heads, mask=row_mask, other=1.0)
+        out = out.to(out_ptr.dtype.element_ty).to(tl.float32) * tau[:, None]
+    tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _l2_clip_bwd_kernel(
+    x_ptr,
+    scale_ptr,
+    tau_ptr,
+    dout_ptr,
+    dx_ptr,
+    dy_ptr,
+    n_rows,
+    heads,
+    threshold,
+    DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+    HAS_TAU: tl.constexpr,
+    WRITE_DY: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
+    cols = tl.arange(0, BLOCK_D)
+    row_mask = rows < n_rows
+    mask = row_mask[:, None] & (cols < DIM)[None, :]
+    offsets = rows[:, None] * DIM + cols[None, :]
+    y = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    if HAS_SCALE:
+        scale = tl.load(scale_ptr + (rows % heads)[:, None] * DIM + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        y = y * scale
+    norm = tl.sqrt_rn(tl.sum(y * y, axis=1))
+    denom = norm + 1e-6
+    ratio = tl.math.div_rn(tl.full(norm.shape, 1.0, tl.float32), denom) * threshold
+    g = tl.load(dout_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    if HAS_TAU:
+        # The gradient reaches the clip at the run dtype, as upstream's cast back between the two hands it on.
+        tau = tl.load(tau_ptr + rows // heads, mask=row_mask, other=1.0)
+        g = (g * tau[:, None]).to(dout_ptr.dtype.element_ty).to(tl.float32)
+    # torch's clamp passes the gradient at the bound itself, and the norm's is zero at a zero vector.
+    clipped = (ratio <= 1.0) & (norm > 0.0)
+    coef = tl.where(clipped, -(ratio / denom) * tl.sum(y * g, axis=1) / tl.where(clipped, norm, 1.0), 0.0)
+    dy = g * tl.minimum(ratio, 1.0)[:, None] + y * coef[:, None]
+    if WRITE_DY:
+        tl.store(dy_ptr + offsets, dy, mask=mask)
+    if HAS_SCALE:
+        dy = dy * scale
+    tl.store(dx_ptr + offsets, dy.to(dx_ptr.dtype.element_ty), mask=mask)
+
+
+def _l2_clip_launch(n_rows: int, dim: int) -> tuple[tuple[int], dict]:
+    block_d = triton.next_power_of_2(dim)
+    block_r = max(1, _L2_CLIP_BLOCK // block_d)
+    return (triton.cdiv(n_rows, block_r),), {"DIM": dim, "BLOCK_D": block_d, "BLOCK_R": block_r, "num_warps": 4}
+
+
+class _FusedL2Clip(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, scale: torch.Tensor | None, tau: torch.Tensor | None, threshold: float):
+        x_c = x.contiguous()
+        heads, dim = x_c.shape[-2], x_c.shape[-1]
+        n_rows = x_c.numel() // dim
+        out = torch.empty_like(x_c)
+        scale_c = None if scale is None else scale.contiguous()
+        tau_c = None if tau is None else tau.float().expand(x_c.shape[:-2]).contiguous()
+        if n_rows > 0:
+            grid, meta = _l2_clip_launch(n_rows, dim)
+            _l2_clip_fwd_kernel[grid](
+                x_c,
+                x_c if scale_c is None else scale_c,
+                x_c if tau_c is None else tau_c,
+                out,
+                n_rows,
+                heads,
+                threshold,
+                HAS_SCALE=scale_c is not None,
+                HAS_TAU=tau_c is not None,
+                **meta,
+            )
+        ctx.save_for_backward(x_c, scale_c, tau_c)
+        ctx.threshold = threshold
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, scale_c, tau_c = ctx.saved_tensors
+        heads, dim = x_c.shape[-2], x_c.shape[-1]
+        n_rows = x_c.numel() // dim
+        dout = grad_out.contiguous()
+        dx = torch.empty_like(x_c)
+        scale_grad = scale_c is not None and ctx.needs_input_grad[1]
+        dy = torch.empty(x_c.shape, device=x_c.device, dtype=torch.float32) if scale_grad else None
+        if n_rows > 0:
+            grid, meta = _l2_clip_launch(n_rows, dim)
+            _l2_clip_bwd_kernel[grid](
+                x_c,
+                x_c if scale_c is None else scale_c,
+                x_c if tau_c is None else tau_c,
+                dout,
+                dx,
+                dx if dy is None else dy,
+                n_rows,
+                heads,
+                ctx.threshold,
+                HAS_SCALE=scale_c is not None,
+                HAS_TAU=tau_c is not None,
+                WRITE_DY=dy is not None,
+                **meta,
+            )
+        dscale = None
+        if scale_grad:
+            dscale = (dy * x_c.float()).reshape(-1, heads, dim).sum(0).to(scale_c.dtype)
+        return dx, dscale, None, None
+
+
+def fused_l2_clip_applies(x: torch.Tensor) -> bool:
+    return x.is_cuda and x.dim() >= 2 and 0 < x.shape[-1] <= _L2_CLIP_MAX_DIM and x.is_floating_point()
+
+
+def fused_l2_clip(
+    x: torch.Tensor, scale: torch.Tensor | None, tau: torch.Tensor | None, threshold: float
+) -> torch.Tensor:
+    """Inkling 2's L2 clip of each ``[..., heads, dim]`` head vector in one kernel each way, in upstream's fp32 math:
+    ``y = x * scale``, ``y * min(threshold / (|y| + 1e-6), 1)`` back at ``x``'s dtype and, with ``tau`` (one per
+    ``x[..., 0, 0]``), that times ``tau`` and rounded again, as the log-scaled clip does."""
+    return _FusedL2Clip.apply(x, scale, tau, float(threshold))

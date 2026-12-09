@@ -18,6 +18,8 @@ from halo.kernels.fused_inkling2 import (
     fused_dual_rms_norm_cat,
     fused_dynamic_short_conv,
     fused_gated_sigmoid_mul,
+    fused_l2_clip,
+    fused_l2_clip_applies,
     fused_short_conv,
     fused_tanh_mix,
 )
@@ -39,6 +41,8 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+# Set on the forward's ``position_ids``: the log scale's per-position factor, keyed by its two constants.
+_LOG_SCALE_ATTR = "_inkling2_log_scale"
 
 
 def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -130,6 +134,54 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _l2_clip_forward(upstream):
+    """One kernel each way on CUDA that saves only its input, where upstream runs about ten and keeps fp32 copies."""
+
+    def forward(self, hidden_states):
+        if fused_l2_clip_applies(hidden_states):
+            return fused_l2_clip(hidden_states, None, None, self.threshold)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    def forward(self, hidden_states, position_ids=None):
+        if fused_l2_clip_applies(hidden_states) and self.scale.shape == hidden_states.shape[-2:]:
+            return fused_l2_clip(hidden_states, self.scale, None, self.threshold)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _log_scale_factor(log_scale, position_ids: torch.Tensor) -> torch.Tensor:
+    """Upstream ``LogScale``'s factor per position, by the same ops, once per forward's ``position_ids``."""
+    key = (log_scale.log_scaling_alpha, log_scale.log_scaling_n_floor)
+    cached = getattr(position_ids, _LOG_SCALE_ATTR, None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    factor = 1.0 + log_scale.log_scaling_alpha * torch.log(
+        ((position_ids + 1).float() / log_scale.log_scaling_n_floor).clamp(min=1.0)
+    )
+    setattr(position_ids, _LOG_SCALE_ATTR, (key, factor))
+    return factor
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    def forward(self, hidden_states, position_ids):
+        if (
+            fused_l2_clip_applies(hidden_states)
+            and self.scale.shape == hidden_states.shape[-2:]
+            and position_ids is not None
+            and torch.broadcast_shapes(position_ids.shape, hidden_states.shape[:-2]) == hidden_states.shape[:-2]
+        ):
+            factor = _log_scale_factor(self.log_scale, position_ids)
+            return fused_l2_clip(hidden_states, self.scale, factor, self.l2_clip.threshold)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
 
 
 def _relative_distance_forward(upstream):
@@ -355,6 +407,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "l2_clip": cls("L2Clip").forward,
+        "scaled_l2_clip": cls("ScaledL2Clip").forward,
+        "log_scaled_l2_clip": cls("LogScaledL2Clip").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -379,7 +434,17 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "attn_output", "hidden_states"),
         "_gated_output_projection_forward",
     )
+    verify_upstream_parameters(upstream["l2_clip"], ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(
+        upstream["log_scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
+    )
     patch_layer_forward(router, _router_forward)
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
+    patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward(upstream["log_scaled_l2_clip"]))
     patch_layer_forward(cls("RMSNorm"), _rms_norm_forward)
     patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward)
     patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
