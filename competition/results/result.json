@@ -27,9 +27,9 @@
  ],
  "warm_up": "run",
  "base_commit": "71fadc48426797d70e9f69a90944587dd86d839a",
- "head_commit": "1eba438d5f4c9922b41e46a6cc45fe91bdadf73d",
+ "head_commit": "20788287493855c905058ca3c241dddc2e4ee4cd",
  "head": {
-  "commit": "1eba438d5f4c9922b41e46a6cc45fe91bdadf73d",
+  "commit": "20788287493855c905058ca3c241dddc2e4ee4cd",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -368,79 +368,79 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 2973.44711724302,
+   "base_rate": 2981.692408611128,
    "base_repeats": [
-    2989.26852599169,
-    2973.44711724302,
-    2973.005113568795
+    2993.384619989823,
+    2981.692408611128,
+    2956.7428520741555
    ],
-   "base_launch_seconds": 49.3,
-   "base_cpu_share": 0.5451276352175077,
-   "base_cgroup_cpu_share": 0.5451722369242663,
+   "base_launch_seconds": 49.1,
+   "base_cpu_share": 0.5461118730991712,
+   "base_cgroup_cpu_share": 0.5461584620430556,
    "base_launches": [
     {
-     "input_rows_per_second": 2989.26852599169,
-     "total_s": 33.453,
-     "cpu_seconds": 292.802,
-     "launch_seconds": 49.2,
-     "cgroup_cpu_seconds": 292.825,
-     "dir": "/scratch/rec-final/gemma4-26b-a4b-data-processing-cpu16/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-1"
+     "input_rows_per_second": 2993.384619989823,
+     "total_s": 33.407,
+     "cpu_seconds": 293.161,
+     "launch_seconds": 48.9,
+     "cgroup_cpu_seconds": 293.186,
+     "dir": "/scratch/rec/gemma-dp/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-1"
     },
     {
-     "input_rows_per_second": 2973.44711724302,
-     "total_s": 33.631,
-     "cpu_seconds": 293.331,
-     "launch_seconds": 49.3,
-     "cgroup_cpu_seconds": 293.355,
-     "dir": "/scratch/rec-final/gemma4-26b-a4b-data-processing-cpu16/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-2"
+     "input_rows_per_second": 2981.692408611128,
+     "total_s": 33.538,
+     "cpu_seconds": 293.048,
+     "launch_seconds": 49.1,
+     "cgroup_cpu_seconds": 293.073,
+     "dir": "/scratch/rec/gemma-dp/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-2"
     },
     {
-     "input_rows_per_second": 2973.005113568795,
-     "total_s": 33.636,
-     "cpu_seconds": 293.198,
+     "input_rows_per_second": 2956.7428520741555,
+     "total_s": 33.821,
+     "cpu_seconds": 294.214,
      "launch_seconds": 49.3,
-     "cgroup_cpu_seconds": 293.224,
-     "dir": "/scratch/rec-final/gemma4-26b-a4b-data-processing-cpu16/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-3"
+     "cgroup_cpu_seconds": 294.24,
+     "dir": "/scratch/rec/gemma-dp/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/base-3"
     }
    ],
-   "head_rate": 152207.00152207,
+   "head_rate": 150150.15015015015,
    "head_repeats": [
-    151975.6838905775,
-    152207.00152207,
-    152905.1987767584
+    150150.15015015015,
+    148809.5238095238,
+    154320.98765432098
    ],
-   "head_launch_seconds": 16.9,
-   "head_cpu_share": 0.7653875379939209,
-   "head_cgroup_cpu_share": 0.7628058103975535,
+   "head_launch_seconds": 16.8,
+   "head_cpu_share": 0.7545045045045043,
+   "head_cgroup_cpu_share": 0.7518768768768769,
    "head_launches": [
     {
-     "input_rows_per_second": 151975.6838905775,
-     "total_s": 0.658,
-     "cpu_seconds": 8.058,
-     "launch_seconds": 16.9,
-     "cgroup_cpu_seconds": 8.038,
-     "dir": "/scratch/rec-final/gemma4-26b-a4b-data-processing-cpu16/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1"
-    },
-    {
-     "input_rows_per_second": 152207.00152207,
-     "total_s": 0.657,
-     "cpu_seconds": 7.984,
-     "launch_seconds": 16.9,
-     "cgroup_cpu_seconds": 7.964,
-     "dir": "/scratch/rec-final/gemma4-26b-a4b-data-processing-cpu16/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-2"
-    },
-    {
-     "input_rows_per_second": 152905.1987767584,
-     "total_s": 0.654,
-     "cpu_seconds": 8.01,
+     "input_rows_per_second": 150150.15015015015,
+     "total_s": 0.666,
+     "cpu_seconds": 8.04,
      "launch_seconds": 16.8,
-     "cgroup_cpu_seconds": 7.982,
-     "dir": "/scratch/rec-final/gemma4-26b-a4b-data-processing-cpu16/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-3"
+     "cgroup_cpu_seconds": 8.012,
+     "dir": "/scratch/rec/gemma-dp/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-1"
+    },
+    {
+     "input_rows_per_second": 148809.5238095238,
+     "total_s": 0.672,
+     "cpu_seconds": 8.032,
+     "launch_seconds": 16.8,
+     "cgroup_cpu_seconds": 8.013,
+     "dir": "/scratch/rec/gemma-dp/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-2"
+    },
+    {
+     "input_rows_per_second": 154320.98765432098,
+     "total_s": 0.648,
+     "cpu_seconds": 7.969,
+     "launch_seconds": 16.7,
+     "cgroup_cpu_seconds": 7.936,
+     "dir": "/scratch/rec/gemma-dp/root/results/gemma4-26b-a4b-data-processing-cpu16/sample/head-3"
     }
    ],
-   "noise_margin": 0.012213825604417018,
+   "noise_margin": 0.03459230739988281,
    "within_noise": false,
-   "speedup": 51.18873668188736,
+   "speedup": 50.35735735735735,
    "checks": {
     "inputs": {
      "pass": true,
@@ -480,25 +480,25 @@
     "cold_launches": {
      "limit": 4.0,
      "base": {
-      "warm_up_s": 33.564,
-      "measured_median_s": 33.631,
-      "ratio": 0.998,
+      "warm_up_s": 33.722,
+      "measured_median_s": 33.538,
+      "ratio": 1.005,
       "warm_up_launch_s": 49.2
      },
      "head": {
-      "warm_up_s": 0.661,
-      "measured_median_s": 0.657,
-      "ratio": 1.006,
+      "warm_up_s": 0.669,
+      "measured_median_s": 0.666,
+      "ratio": 1.005,
       "warm_up_launch_s": 16.8
      },
      "problems": [],
      "pass": true
     },
     "whole_launch": {
-     "clock_saved_s": 32.97,
-     "launch_saved_s": 32.4,
-     "needed_s": 14.73,
-     "margin_s": 17.67,
+     "clock_saved_s": 32.87,
+     "launch_saved_s": 32.3,
+     "needed_s": 14.65,
+     "margin_s": 17.65,
      "problems": [],
      "pass": true
     }
@@ -506,14 +506,14 @@
   }
  ],
  "verdict": {
-  "gain": 51.18873668188736,
+  "gain": 50.35735735735736,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 281.3,
- "launch_seconds": 264.4,
+ "wall_seconds": 314.9,
+ "launch_seconds": 263.6,
  "launches": 8
 }
