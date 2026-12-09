@@ -30,6 +30,8 @@ The following shared files are also present in our other tracks and are credited
 
 Measured on one NVIDIA H200 with 141 GiB memory on Modal Sandboxes against base commit `71fadc48426797d70e9f69a90944587dd86d839a` from clean head commit `a794ca2a5890`. Each side ran 25 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. Geometric mean throughput across the 9 points both sides fit rose from 2,346.5 to 3,873.7 tokens/s/GPU, a gain of 1.6508x or +65.08%. Peak allocated memory stayed between 115.6 and 117.4 GiB across all large points compared to 125.3 GiB on base `seq 4k, batch 5`, and `seq 32k, batch 1` fits on head at 3,242.1 tokens/s/GPU using 115.6 GiB where base OOMs. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `728/728` optimizer parameter updates.
 
+The submitted tip differs from that commit in one training-path change: selective checkpointing in `halo/trainers/distributed_trainer.py` now turns on for single-rank jobs only, where it used to turn on whenever PP, EP and CP were off. Both conditions hold on this one-GPU row, so the submitted tip runs the code path measured here.
+
 | Point | Base tok/s/GPU | Head tok/s/GPU | Speedup | Base GiB | Head GiB |
 |---|---:|---:|---:|---:|---:|
 | seq 1k, batch 1 | 1,547.6 | 3,213.5 | 2.077x | 61.1 | 74.3 |
