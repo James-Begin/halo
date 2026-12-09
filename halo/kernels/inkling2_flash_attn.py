@@ -10,16 +10,21 @@ import triton.language as tl
 _LOG2E = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 
+# One tile shape per kernel, the fastest on H100 at Inkling-2-Mini's heads (24 query, 8 key-value, head_dim 128) over
+# 1k-4k rows: the tiles fix the order each sum runs in, so the autotuner, which picks only warps and stages, never
+# changes a launch's numbers. 64x32 tiles also fit head_dim 256.
 _FWD_CONFIGS = [
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=3),
-    triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=3),
+    triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=4),
+    triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=3),
 ]
 
-_BWD_CONFIGS = [
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
-    triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=8, num_stages=2),
-    triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+_BWD_DQ_CONFIGS = [
+    triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=1),
+    triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=3),
+]
+
+_BWD_DKDV_CONFIGS = [
+    triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=3),
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=2),
 ]
 
@@ -229,7 +234,7 @@ def _bwd_preprocess_kernel(
         )
 
 
-@triton.autotune(configs=_BWD_CONFIGS, key=["HEAD_DIM", "IS_SLIDING", "WRITE_DPB"])
+@triton.autotune(configs=_BWD_DQ_CONFIGS, key=["HEAD_DIM", "IS_SLIDING", "WRITE_DPB"])
 @triton.jit
 def _bwd_dq_dpb_kernel(
     q_ptr,
@@ -369,7 +374,7 @@ def _bwd_dq_dpb_kernel(
         )
 
 
-@triton.autotune(configs=_BWD_CONFIGS, key=["HEAD_DIM", "IS_SLIDING"])
+@triton.autotune(configs=_BWD_DKDV_CONFIGS, key=["HEAD_DIM", "IS_SLIDING"])
 @triton.jit
 def _bwd_dkdv_kernel(
     q_ptr,
