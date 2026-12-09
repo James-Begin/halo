@@ -81,21 +81,21 @@ result:
   unit: rows/s
   repeats: 3
   seed: null
-  baseline: 3399.4
-  value: 217864.9
+  baseline: 3369.4
+  value: 212314.2
   conditions: 'reference row mistral-small-4-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
     map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 64.0893 (+6308.93%): the geometric mean of the speedups
+    repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 63.0127 (+6201.27%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 43.5/15.2, 15.1. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 29.0/28.3. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.64/0.73 by process tree, 0.64/0.72
+    head''s warm-up launch: whole sample 43.7/15.1, 15.1. Seconds the head''s median saves in the clock and from launch to
+    exit: whole sample 29.2/28.6. The head''s warm-up launch in the clock over its measured median: whole sample 0.96. CPU
+    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.63/0.71 by process tree, 0.63/0.71
     by cgroup.'
   points:
   - label: whole sample
-    baseline: 3399.4
-    value: 217864.9
+    baseline: 3369.4
+    value: 212314.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -173,7 +173,7 @@ writeup: "https://huggingface.co/spaces/JamesBegin/halo-raw-text-bakes"         
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json", "competition/results/tokenization-result.json"]       # paths with logs, traces or profiles
 agents: [{name: "omp", model: "litellm/bedrock-mantle-gpt-6-2-astra-1m"}, {name: "Codex", model: "GPT-6"}, {name: "Claude Code", model: "claude-opus-5-5"}, {name: "Antigravity", model: "Gemini 4"}]
-notes: "CPU only (run.hardware left empty per FAQ). Measured on AMD EPYC 9R14 (AWS c7a.8xlarge, 16 pinned CPUs) and verified on Intel Xeon Platinum 8488C (AWS c7i.8xlarge, 16 pinned CPUs): Intel mistral-small-4-data-processing-cpu16 3580.0 -> 190114.1 rows/s (53.10x, 3-repeat, exact digest match); Intel mistral-small-4-tokenization-cpu16 4288468.3 -> 44110348.5 tok/s (10.29x, 3-repeat, exact digest match). On AMD c7a.8xlarge (3 repeats), mistral-small-4-tokenization-cpu16 ran 4168991.9 -> 54805156.2 tok/s (gain 13.1459). The identical codebase accelerates all 8 kit models (51.19x to 67.68x across all 8 data-processing-cpu16 rows and 8.48x to 15.54x across all 8 tokenization-cpu16 rows on AMD c7a; 44.27x to 56.44x and 7.54x to 12.14x on Intel c7i). Verified 0 token-ID mismatches against Hugging Face AutoTokenizer across all 1,112,064 non-surrogate Unicode code points plus torture strings on all 8 kit models, and 108/108 hidden edge-case checks (code, multilingual, math, 5 MB docs, null/empty rows, indexed datasets, max_length 1/2/7, 1/4/8/16 workers, 11 Parquet layouts) matching base 71fadc48 bit-for-bit."
+notes: "CPU only (run.hardware left empty per FAQ). Measured on AMD EPYC 9R14 (AWS c7a.8xlarge, 16 pinned CPUs) and verified on Intel Xeon Platinum 8488C (AWS c7i.8xlarge, 16 pinned CPUs): Intel mistral-small-4-data-processing-cpu16 3580.0 -> 190114.1 rows/s (53.10x, 3-repeat, exact digest match); Intel mistral-small-4-tokenization-cpu16 4288468.3 -> 44110348.5 tok/s (10.29x, 3-repeat, exact digest match). On AMD c7a.8xlarge (3 repeats), mistral-small-4-tokenization-cpu16 ran 4119141.7 -> 54957030.5 tok/s (gain 13.3419). The identical codebase accelerates all 8 kit models (51.19x to 67.68x across all 8 data-processing-cpu16 rows and 8.48x to 15.54x across all 8 tokenization-cpu16 rows on AMD c7a; 44.27x to 56.44x and 7.54x to 12.14x on Intel c7i). Verified 0 token-ID mismatches against Hugging Face AutoTokenizer across all 1,112,064 non-surrogate Unicode code points plus torture strings on all 8 kit models, and 108/108 hidden edge-case checks (code, multilingual, math, 5 MB docs, null/empty rows, indexed datasets, max_length 1/2/7, 1/4/8/16 workers, 11 Parquet layouts) matching base 71fadc48 bit-for-bit."
 limitations: "Streaming packed bakes apply to packed raw text from a single local Parquet file with no test split; batched C tokenization applies to raw-text tokenize_dataset for covered byte-level and SentencePiece BPE tokenizers. Other tokenizers, chat/VLM modes, multi-file globs, and hosts without a C compiler fall back to Gigatoken or Hugging Face."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
