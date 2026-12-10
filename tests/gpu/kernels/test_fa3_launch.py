@@ -16,6 +16,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.hardware import is_hopper_gpu
 from halo.models.attention import fa3_launch
 from halo.models.attention.backend_setup import patch_transformers_fa3_interface
+from tests.common.attention_kernels import kernel_calls
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
@@ -109,6 +110,22 @@ def test_masked_call_stays_on_transformers() -> None:
     assert all(torch.equal(a, b) for a, b in zip(got, expected, strict=True))
 
 
+def test_wrapped_entry_point_sees_every_call() -> None:
+    """A hook on flash_attn_interface's entry points, as kernel_calls sets, sends the call through transformers."""
+    inputs = _qkv(1, 256, 11)
+    direct = fa3_launch.build_fa3_attention_forward(flash_attention_forward)
+    with (
+        kernel_calls() as calls,
+        patch.object(fa3_launch.Fa3Attention, "apply", wraps=fa3_launch.Fa3Attention.apply) as launch,
+    ):
+        got = _run(direct, inputs, 11, deterministic=True)
+    assert launch.call_count == 0 and calls == {"flash_attention_3": 1}, f"{launch.call_count} launches, {dict(calls)}"
+    with patch.object(fa3_launch.Fa3Attention, "apply", wraps=fa3_launch.Fa3Attention.apply) as launch:
+        again = _run(direct, inputs, 11, deterministic=True)
+    assert launch.call_count == 1, "the direct path stayed off after the hook was removed"
+    assert all(torch.equal(a, b) for a, b in zip(got, again, strict=True))
+
+
 def test_patch_registers_the_direct_interface() -> None:
     patch_transformers_fa3_interface()
     patch_transformers_fa3_interface()
@@ -134,6 +151,7 @@ def run(ctx) -> dict:
     record_check(checks, "strided_inputs_match", test_strided_inputs_match)
     record_check(checks, "default_backward_matches_to_rounding", test_default_backward_matches_to_rounding)
     record_check(checks, "masked_call_stays_on_transformers", test_masked_call_stays_on_transformers)
+    record_check(checks, "wrapped_entry_point_sees_every_call", test_wrapped_entry_point_sees_every_call)
     record_check(checks, "patch_registers_the_direct_interface", test_patch_registers_the_direct_interface)
     return {"checks": checks}
 

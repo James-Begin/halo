@@ -4,6 +4,8 @@ call, which a short row's step waits on. Calls the direct path does not cover go
 
 from __future__ import annotations
 
+import sys
+
 import torch
 
 from halo.models.attention.selection import flash_attention_deterministic, flash_kernel
@@ -102,7 +104,13 @@ def build_fa3_attention_forward(transformers_forward):
     """``transformers_forward`` is transformers' flash interface, which takes every call the direct path leaves.
     ``ImportError`` without an FA3 build."""
     # Importing flash_attn_interface loads the extension that registers torch.ops.flash_attn_3.
-    flash_kernel("flash_attention_3")
+    entry_points = (flash_kernel("flash_attention_3"), flash_kernel("flash_attention_3", varlen=False))
+    interface = sys.modules[entry_points[0].__module__]
+
+    def entry_points_unwrapped() -> bool:
+        # A hook a profiler or test sets on flash_attn_interface's entry points sees every call, as transformers' path
+        # goes through them.
+        return interface.flash_attn_varlen_func is entry_points[0] and interface.flash_attn_func is entry_points[1]
 
     def fa3_attention_forward(
         module,
@@ -118,7 +126,9 @@ def build_fa3_attention_forward(transformers_forward):
         s_aux=None,
         **kwargs,
     ):
-        if not _takes_direct_path(query, key, value, attention_mask, softcap, s_aux, kwargs):
+        if not entry_points_unwrapped() or not _takes_direct_path(
+            query, key, value, attention_mask, softcap, s_aux, kwargs
+        ):
             return transformers_forward(
                 module,
                 query,
