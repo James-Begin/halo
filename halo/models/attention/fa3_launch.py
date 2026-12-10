@@ -25,10 +25,13 @@ class Fa3Attention(torch.autograd.Function):
     def forward(
         ctx, q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scale, causal, window, deterministic
     ):
+        # Saved as launched, so the backward's dq, dk and dv, built like them, have a unit last stride too.
+        q, k = _stride_one_last(q), _stride_one_last(k)
+        v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
         out, softmax_lse, *_ = torch.ops.flash_attn_3.fwd(
-            _stride_one_last(q),
-            _stride_one_last(k),
-            v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v,
+            q,
+            k,
+            v,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
             max_seqlen_q=max_seqlen_q,

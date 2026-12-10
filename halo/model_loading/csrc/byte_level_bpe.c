@@ -428,7 +428,7 @@ static void load_merges(Tok* t, const char* merges, size_t vocab_count, int thre
         c[0] = whole; n = 1;
         parse_merges(&c[0]);
     }
-    t->n_unresolved += *c[n - 1].next != ']';  // a malformed entry, or an element that is no merge, ends the parse early
+    t->n_unresolved += c[n - 1].bad || *c[n - 1].next != ']';  // a malformed entry, or an element that is no merge, ends the parse early
     size_t total = 0;
     for (int i = 0; i < n; ++i) total += c[i].n;
     size_t need = vocab_count * 4;
