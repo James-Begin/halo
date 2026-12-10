@@ -16,8 +16,9 @@ We sped up Muse-Glimmer-30B LoRA SFT along the CUDA forward and backward path, w
 
 ### Primary contribution unique to `opt-meta`
 
-- `halo/kernels/fused_muse_glimmer.py` and `halo/models/families/muse_glimmer.py`: fused Triton and CUDA forward patches covering centered `1 + w` RMSNorm, fused centered RMSNorm with residual addition, sigmoid-gated attention output multiplication, native `F.rms_norm`, fused GLU MLP, fused Liger RoPE, contiguous QK norm before transpose, and folding `qk_scale_factor` into attention scaling.
-- `halo/kernels/fused_glu.py` and `halo/kernels/fused_lora.py`: coalesced 4-lane `Philox4x-7r` fused frozen-base PEFT LoRA and 1-pass recompute-GLU `down_proj` backward at `BLOCK=1024`, `num_warps=8`, reaching 2,929 GB/s on H200. Recomputing the GLU output and LoRA dropout mask in one pass cuts saved MLP activation memory from 3.455 to 1.726 GiB per layer on Muse-Glimmer-30B while keeping small launch-bound batches on ATen dropout below 16M and 32M elements. The LoRA scale rides in the backward GEMMs' `alpha`, which drops two launches per adapted projection; at the row's scale of 2 the gradients are bit-identical.
+- `halo/kernels/fused_muse_glimmer.py` and `halo/models/families/muse_glimmer.py`: fused Triton and CUDA forward patches covering centered `1 + w` RMSNorm, fused centered RMSNorm with residual addition, sigmoid-gated attention output multiplication, native `F.rms_norm` and fused GLU MLP. A DTensor weight or input takes the eager norm, so a tensor-parallel run never passes one to the Triton kernel.
+- `halo/kernels/qk_norm_rope.py`, which extends the dense Qwen3 kernel from `opt-hf`: the weightless q/k norm, `qk_scale_factor` and RoPE as one Triton launch forward and one backward, in place of two norms, a multiply and Liger's RoPE, with the rotation skipped on the NoPE layers. It lands no further from fp64 than the launches it replaces. With FA3's direct launch below, it cuts the `seq 1k, batch 1` step by about 9%.
+- `halo/kernels/fused_glu.py` and `halo/kernels/fused_lora.py`: coalesced 4-lane `Philox4x-7r` fused frozen-base PEFT LoRA and 1-pass recompute-GLU `down_proj` backward at `BLOCK=1024`, `num_warps=8`, reaching 2,929 GB/s on H200. Recomputing the GLU output and LoRA dropout mask in one pass cuts saved MLP activation memory from 3.455 to 1.726 GiB per layer on Muse-Glimmer-30B while keeping small launch-bound batches on ATen dropout below 16M and 32M elements. The LoRA scale goes into the backward GEMMs' `alpha`, which drops two launches per adapted projection; at the row's scale of 2 the gradients are bit-identical.
 
 ### Shared Halo training-loop code
 
@@ -25,25 +26,28 @@ The following shared files are also present in our other tracks and are credited
 
 - `halo/model_loading/liger/cross_entropy.py` and `halo/trainers/sft.py`: big-chunk fused linear cross-entropy over supervised tokens. The gate that picks it unwraps the model once per wrapper instead of once per step.
 - `halo/optimizers/adamw_bf16.py` and `halo/trainers/parallelism/grad_clipping.py`: Hopper `sm_90` multi-tensor `AdamWBF16` with deferred gradient clipping.
+- `halo/models/attention/fa3_launch.py`: transformers' `flash_attention_3` interface calls FA3's CUDA ops from one autograd function, skipping the host layers of `flash_attn_interface`, bit-equal to it under the deterministic backward. It saves the unit-strided inputs it launched, so a strided query's backward works where transformers' own interface refuses it. While a profiler or test wraps `flash_attn_interface`'s entry points, calls go through them instead.
+- `halo/kernels/triton_launch.py`, credited on `opt-inkling`: `@cached_launch` sends a Triton kernel's first launch per argument key through Triton and calls the compiled kernel directly after that, at about 8.9 µs of host time against Triton's 11.4 µs. Here it wraps the norm, gate, q/k norm and RoPE, GLU and LoRA-dropout kernels, worth about 5% at `seq 1k, batch 1`.
+- `halo/trainers/loop/module_walks.py` and `halo/trainers/distributed_trainer.py`: transformers' per-step `model.train()`, `model.zero_grad()` and the clip's `model.parameters()` read the model's modules and parameters flattened once, instead of recursing through every submodule each step.
 - `halo/models/selective_gc.py` and `halo/models/gradient_checkpointing.py`: sub-layer selective checkpointing, opt-in through `HALO_SELECTIVE_GC=1` and off in every measurement here.
 
 ## Result
 
-Measured with `compare.py run muse-glimmer-30b-sft-lora-1gpu` on one NVIDIA H100 80GB HBM3, a Google Cloud `a3-highgpu-1g`. The base is commit `71fadc48426797d70e9f69a90944587dd86d839a` and the head is commit `2eb61539daec`. Each side ran 25 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. The container was set up as a judge would run it: read-only root, clone and model cache, `--network none`, a tmpfs `/tmp` and a fresh `HOME`.
+Measured with `compare.py run muse-glimmer-30b-sft-lora-1gpu` on one NVIDIA H100 80GB HBM3, a Google Cloud `a3-highgpu-1g`. The base is commit `71fadc48426797d70e9f69a90944587dd86d839a` and the head is commit `7566eaa0a52f`. Each side ran 25 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. The container was set up as a judge would run it: read-only root, clone and model cache, `--network none`, a tmpfs `/tmp` and a fresh `HOME`.
 
-Geometric mean throughput across the 5 points both sides fit rose from 2,056.4 to 2,930.6 tokens/s/GPU, a gain of 1.4251x or +42.51%. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `728/728` optimizer parameter updates. On the 80 GB card the base runs out of memory from `seq 8k, batch 1` up, so those points do not count; the head fits `8k` and `16k` and holds less peak memory than the base at every point both fit.
+Geometric mean throughput across the 5 points both sides fit rose from 2,122.0 to 3,151.9 tokens/s/GPU, a gain of 1.4853x or +48.53%. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `728/728` optimizer parameter updates. On the 80 GB card the base runs out of memory from `seq 8k, batch 1` up, so those points do not count; the head fits `8k` and `16k` and holds less peak memory than the base at every point both fit.
 
 The submitted tip adds only this page, the manifest and `competition/results/result.json` to that commit.
 
 | Point | Base tok/s/GPU | Head tok/s/GPU | Speedup | Base GiB | Head GiB |
 |---|---:|---:|---:|---:|---:|
-| seq 1k, batch 1 | 1,635.6 | 2,146.9 | 1.313x | 61.1 | 59.1 |
-| seq 1k, batch 6 | 2,259.6 | 3,290.0 | 1.456x | 78.0 | 64.0 |
-| seq 2k, batch 1 | 2,001.0 | 2,989.6 | 1.494x | 64.4 | 60.5 |
-| seq 2k, batch 3 | 2,240.8 | 3,251.8 | 1.451x | 78.0 | 64.0 |
-| seq 4k, batch 1 | 2,218.8 | 3,148.2 | 1.419x | 71.2 | 62.5 |
-| seq 8k, batch 1 | OOM | 3,222.3 | not counted | - | 65.7 |
-| seq 16k, batch 1 | OOM | 3,184.1 | not counted | - | 73.8 |
+| seq 1k, batch 1 | 1,753.2 | 2,675.7 | 1.526x | 61.1 | 59.1 |
+| seq 1k, batch 6 | 2,297.7 | 3,398.4 | 1.479x | 78.0 | 64.0 |
+| seq 2k, batch 1 | 2,070.8 | 3,128.1 | 1.511x | 64.4 | 60.5 |
+| seq 2k, batch 3 | 2,282.5 | 3,364.5 | 1.474x | 78.0 | 64.0 |
+| seq 4k, batch 1 | 2,259.8 | 3,250.3 | 1.438x | 71.2 | 62.5 |
+| seq 8k, batch 1 | OOM | 3,315.3 | not counted | - | 65.7 |
+| seq 16k, batch 1 | OOM | 3,263.9 | not counted | - | 73.8 |
 | seq 32k, batch 1 | OOM | OOM | - | - | - |
 
 ## How to reproduce

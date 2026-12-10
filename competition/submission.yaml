@@ -83,10 +83,10 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 2056.4
-  value: 2930.6
+  baseline: 2122.0
+  value: 3151.9
   conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 1.4251 (+42.51%):
+    warm-up launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 1.4853 (+48.53%):
     the geometric mean of the speedups of the 5 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 8k, batch 1 does not fit on the base; seq 8k, largest batch that fits (1) does not fit on the base; seq 16k, batch
     1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch 1 does not fit
@@ -96,17 +96,17 @@ result:
     (3) 78.0/64.0; seq 4k, batch 1 71.2/62.5; seq 4k, largest batch that fits (1) 71.2/62.5; seq 8k, batch 1 -/65.7; seq 8k,
     largest batch that fits (1) -/65.7; seq 16k, batch 1 -/73.8; seq 16k, largest batch that fits (1) -/73.8; seq 32k, batch
     1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head: seq 1k, batch
-    1 32.8/33.3; seq 1k, largest batch that fits (6) 34.8/34.7; seq 2k, batch 1 33.2/33.3; seq 2k, largest batch that fits
-    (3) 35.2/34.7; seq 4k, batch 1 33.9/34.0; seq 4k, largest batch that fits (1) 33.9/34.0; seq 8k, batch 1 -/35.2; seq 8k,
-    largest batch that fits (1) -/35.2; seq 16k, batch 1 -/38.0; seq 16k, largest batch that fits (1) -/38.0; seq 32k, batch
+    1 29.0/29.5; seq 1k, largest batch that fits (6) 31.1/31.0; seq 2k, batch 1 29.4/29.7; seq 2k, largest batch that fits
+    (3) 31.1/30.9; seq 4k, batch 1 30.2/30.3; seq 4k, largest batch that fits (1) 30.2/30.3; seq 8k, batch 1 -/31.5; seq 8k,
+    largest batch that fits (1) -/31.5; seq 16k, batch 1 -/34.2; seq 16k, largest batch that fits (1) -/34.2; seq 32k, batch
     1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured window, base/head:
-    seq 1k, batch 1 35.2/35.2; seq 1k, largest batch that fits (6) 45.6/42.2; seq 2k, batch 1 37.2/36.0; seq 2k, largest batch
-    that fits (3) 46.1/42.2; seq 4k, batch 1 41.3/39.2; seq 4k, largest batch that fits (1) 41.3/39.2; seq 8k, batch 1 -/45.4;
-    seq 8k, largest batch that fits (1) -/45.4; seq 16k, batch 1 -/58.6; seq 16k, largest batch that fits (1) -/58.6; seq
+    seq 1k, batch 1 31.3/30.9; seq 1k, largest batch that fits (6) 41.7/38.2; seq 2k, batch 1 33.3/32.3; seq 2k, largest batch
+    that fits (3) 41.8/38.2; seq 4k, batch 1 37.4/35.2; seq 4k, largest batch that fits (1) 37.4/35.2; seq 8k, batch 1 -/41.3;
+    seq 8k, largest batch that fits (1) -/41.3; seq 16k, batch 1 -/54.2; seq 16k, largest batch that fits (1) -/54.2; seq
     32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median and range and the
     head''s median, printed and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k, largest batch that fits (6) 1.9
-    (1.9 to 1.9)/1.6; seq 2k, batch 1 1.9 (1.9 to 1.9)/2.0; seq 2k, largest batch that fits (3) 1.9 (1.9 to 1.9)/1.6; seq
-    4k, batch 1 1.2 (1.2 to 1.2)/1.3; seq 4k, largest batch that fits (1) 1.2 (1.2 to 1.2)/1.3; seq 8k, batch 1 - (- to -)/1.0;
+    (1.9 to 1.9)/1.4; seq 2k, batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (3) 1.9 (1.9 to 1.9)/1.1; seq
+    4k, batch 1 1.2 (1.2 to 1.2)/1.2; seq 4k, largest batch that fits (1) 1.2 (1.2 to 1.2)/1.2; seq 8k, batch 1 - (- to -)/1.0;
     seq 8k, largest batch that fits (1) - (- to -)/1.0; seq 16k, batch 1 - (- to -)/1.0; seq 16k, largest batch that fits
     (1) - (- to -)/1.0; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record,
     printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether
@@ -116,23 +116,23 @@ result:
     seq 4k, largest batch that fits (1) 728/728, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1635.6
-    value: 2146.9
+    baseline: 1753.2
+    value: 2675.7
   - label: seq 1k, largest batch that fits (6)
-    baseline: 2259.6
-    value: 3290.0
+    baseline: 2297.7
+    value: 3398.4
   - label: seq 2k, batch 1
-    baseline: 2001.0
-    value: 2989.6
+    baseline: 2070.8
+    value: 3128.1
   - label: seq 2k, largest batch that fits (3)
-    baseline: 2240.8
-    value: 3251.8
+    baseline: 2282.5
+    value: 3364.5
   - label: seq 4k, batch 1
-    baseline: 2218.8
-    value: 3148.2
+    baseline: 2259.8
+    value: 3250.3
   - label: seq 4k, largest batch that fits (1)
-    baseline: 2218.8
-    value: 3148.2
+    baseline: 2259.8
+    value: 3250.3
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -210,7 +210,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json"]
 agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Antigravity", model: "Claude Opus 5.5"}, {name: "Claude Code", model: "Claude Opus 5.5"}]
-notes: "Measured on 1x NVIDIA H100 80GB HBM3 (Google Cloud a3-highgpu-1g) in a judge-style container (read-only root and model cache, --network none) with public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48. All 5 points that fit on the base passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 1.4251x, +42.51%, 5/5 outside noise, 728/728 optimizer updates matched). The base runs out of memory from seq 8k up on 80 GB; the head fits 8k and 16k (not counted)."
+notes: "Measured on 1x NVIDIA H100 80GB HBM3 (Google Cloud a3-highgpu-1g) in a judge-style container (read-only root and model cache, --network none) with public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48. All 5 points that fit on the base passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 1.4853x, +48.53%, 5/5 outside noise, 728/728 optimizer updates matched). The base runs out of memory from seq 8k up on 80 GB; the head fits 8k and 16k (not counted)."
 limitations: "Muse Glimmer patches target the CUDA language-model forward path and fall back to upstream Python modules on CPU. Coalesced Philox4x-7r recomputation activates on CUDA above launch-bound element thresholds (16M for linear LoRA, 32M for GLU-down) and falls back to ATen dropout below them. The fused LoRA path covers a frozen nn.Linear base with one active adapter and no DoRA, and falls back to PEFT's forward otherwise."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
