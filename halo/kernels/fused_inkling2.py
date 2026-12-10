@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
+from halo.kernels.triton_launch import cached_launch
+
 _MAX_RES_H = 8192
 _MIX_BLOCK_H = 512
 _CONV_BLOCK_S = 32
@@ -42,6 +44,7 @@ def _row_view(x: torch.Tensor) -> torch.Tensor:
 # ---- 1. Fused Block / Message Attention Residual ----
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_tokens", "n_blocks"])
 def _attn_res_stats_kernel(
     blk_ptr,
@@ -78,6 +81,7 @@ def _attn_res_stats_kernel(
         tl.store(scores_ptr + base_s + qi, tl.sum(x * qv, axis=0) * scale)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_tokens", "n_blocks"])
 def _attn_res_mix_fwd_kernel(
     blk_ptr,
@@ -114,6 +118,7 @@ def _attn_res_mix_fwd_kernel(
         tl.store(out_ptr + n * stride_out_n + qi * stride_out_q + cols, acc, mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_tokens", "n_blocks"])
 def _attn_res_bwd_stats_kernel(
     blk_ptr,
@@ -151,6 +156,7 @@ def _attn_res_bwd_stats_kernel(
         tl.store(dx_q_ptr + base + qi, tl.sum(x * qv, axis=0) * inv_sqrt_h)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_tokens", "n_blocks"])
 def _attn_res_bwd_dx_kernel(
     blk_ptr,
@@ -207,9 +213,8 @@ def _attn_res_bwd_dx_kernel(
     ds_q = w_q * (r * x_dy_q - weighted_dw)
     x_q_q = tl.load(dx_q_ptr + own, mask=q_mask, other=0.0)
     ck = (r * r / width) * tl.sum(w_q * x_dy_q + ds_q * x_q_q, axis=0)
-    if WRITE_DS:
-        if tl.program_id(2) == 0:
-            tl.store(ds_ptr + own, ds_q, mask=q_mask)
+    if WRITE_DS and tl.program_id(2) == 0:
+        tl.store(ds_ptr + own, ds_q, mask=q_mask)
     if k < n_blocks - 1:
         x = tl.load(blk_ptr + n * stride_blk_n + k * stride_blk_k + cols, mask=mask, other=0.0).to(tl.float32)
     else:
@@ -388,6 +393,7 @@ def fused_attention_residual(
 # ---- 2. Fused [B, S, D] Static Causal Short Convolution ----
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["seq_len"])
 def _short_conv_fwd_kernel(
     x_ptr,
@@ -438,6 +444,7 @@ def _short_conv_fwd_kernel(
     )
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["seq_len"])
 def _short_conv_bwd_dx_kernel(
     dy_ptr,
@@ -592,6 +599,7 @@ def fused_short_conv(
 # ---- 3. Fused [B, S, D] Dynamic Short Convolution ----
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["seq_len"])
 def _dyn_short_conv_fwd_kernel(
     x_ptr,
@@ -643,6 +651,7 @@ def _dyn_short_conv_fwd_kernel(
     tl.store(out_ptr + b * stride_ob + s[:, None] * stride_os + d[None, :], out, mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["seq_len"])
 def _dyn_short_conv_bwd_kernel(
     x_ptr,
@@ -825,6 +834,7 @@ def fused_dynamic_short_conv(
 # ---- 4. Fused MessageGate Primitives ----
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _dual_rms_norm_cat_fwd_kernel(
     a_ptr,
@@ -856,6 +866,7 @@ def _dual_rms_norm_cat_fwd_kernel(
         tl.store(out_ptr + row * stride_out + width + cols, x * r, mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _dual_rms_norm_cat_bwd_kernel(
     a_ptr,
@@ -957,6 +968,7 @@ def fused_dual_rms_norm_cat(a: torch.Tensor, b: torch.Tensor, eps: float, out_dt
     return _DualRMSNormCat.apply(a, b, eps, out_dtype)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _tanh_mix_fwd_kernel(
     fg_ptr,
@@ -983,6 +995,7 @@ def _tanh_mix_fwd_kernel(
     tl.store(out_ptr + rows * width + cols, (1.0 - fg) * h + mg * m, mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _tanh_mix_bwd_kernel(
     fg_ptr,
@@ -1083,6 +1096,7 @@ def fused_tanh_mix(fg: torch.Tensor, mg: torch.Tensor, h: torch.Tensor, m: torch
     return _TanhMix.apply(fg, mg, h, m)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_elements"])
 def _gated_sigmoid_mul_fwd_kernel(x_ptr, g_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -1092,6 +1106,7 @@ def _gated_sigmoid_mul_fwd_kernel(x_ptr, g_ptr, out_ptr, n_elements, BLOCK: tl.c
     tl.store(out_ptr + off, (x.to(tl.float32) * tl.sigmoid(g)).to(x.dtype), mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_elements"])
 def _gated_sigmoid_mul_bwd_kernel(x_ptr, g_ptr, dy_ptr, dx_ptr, dg_ptr, n_elements, BLOCK: tl.constexpr):
     off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -1143,6 +1158,7 @@ _L2_CLIP_BLOCK = 2048
 _L2_CLIP_MAX_DIM = 1024
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _l2_clip_fwd_kernel(
     x_ptr,
@@ -1177,6 +1193,7 @@ def _l2_clip_fwd_kernel(
     tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _l2_clip_bwd_kernel(
     x_ptr,
@@ -1304,6 +1321,7 @@ def fused_l2_clip(
 # ---- Weighted RMSNorm written in the dtype of the op it feeds ----
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _rms_norm_fwd_kernel(x_ptr, w_ptr, out_ptr, rstd_ptr, n_rows, width, stride_x, eps, BLOCK_H: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
@@ -1316,6 +1334,7 @@ def _rms_norm_fwd_kernel(x_ptr, w_ptr, out_ptr, rstd_ptr, n_rows, width, stride_
     tl.store(out_ptr + row * width + cols, (x * r * w).to(out_ptr.dtype.element_ty), mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _rms_norm_bwd_kernel(
     x_ptr,

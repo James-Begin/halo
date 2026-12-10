@@ -738,6 +738,18 @@ On 8× B300 with two NUMA nodes, a 1.2.0 development build, two runs per arm aga
 
 Only `torchrun` takes the flag. `halo launch --numa-binding <mode>` takes torchrun's modes and places the flag on its `torchrun` line, ahead of the script; with `--accelerate` or a single process it refuses the flag, since `accelerate launch` and `python` have no NUMA binding. `HALO_DATASET_NUM_PROC`'s default counts each rank's bound CPUs.
 
+## Cached Triton launches
+
+A small Triton kernel costs about 11.4 µs of host time per launch through `JITFunction.run` on H100 with Triton 3.6, against 4.0 µs for the compiled kernel's own launcher: the rest binds the arguments, specializes each one and hashes the cache key on every call, and builds launch metadata for Triton's launch hooks even when none is set. `@cached_launch` (`halo/kernels/triton_launch.py`), placed above a kernel's `@triton.jit`, sends the first launch of each argument key through Triton, which compiles it as usual, and calls the compiled kernel directly after that, at about 8.9 µs a launch. The key holds at least what Triton specializes on: each constexpr's value, each launch option, a tensor's dtype and 16-byte alignment, and an int's width, whether it is 1 and whether 16 divides it. A launch hook set on `triton.knobs` still fires. A pre-run hook, a stage-inspection pipeline, `torch.compile` tracing and an argument the key does not read, such as a reinterpreted tensor, take Triton's path. An autotuned kernel keeps Triton's launch.
+
+Inkling 2 Mini LoRA SFT on 1× H100 runs about 3,700 Halo Triton launches a step. With its kernels wrapped, two runs per arm, at unchanged peak memory:
+
+| Row length × batch | tok/s/GPU, Triton launch → cached |
+|---|---|
+| 1,024 × 1 | 1,891 → 1,990 (+5.2%) |
+| 2,048 × 1 | 3,751 → 3,884 (+3.5%) |
+| 4,096 × 1 | 6,055 → 6,295 (+4.0%) |
+
 ## Using EfficiencyCallback
 
 Set `enable_efficiency_metrics: true` in any YAML; every standard training script builds the callback through `build_run_callbacks`, deriving EP/TP/CP sizes from `ParallelismConfig` and setting `include_num_input_tokens_seen="all"`. It is off by default because multi-sequence trainers (DPO, SMPO, reward, distillation) report a misleading utilization. See [Performance & Balancing Flags](../reference/configuration-reference.md#performance--balancing-flags).

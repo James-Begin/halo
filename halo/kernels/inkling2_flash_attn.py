@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.triton_launch import cached_launch
+
 _LOG2E = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 
@@ -167,6 +169,7 @@ def _fwd_kernel(
     tl.store(lse_ptr + b * stride_lb + h * stride_lh + offs_m64, lse_log2, mask=m_mask)
 
 
+@cached_launch
 @triton.jit
 def _bwd_preprocess_kernel(
     o_ptr,
