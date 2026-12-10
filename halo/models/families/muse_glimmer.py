@@ -63,18 +63,18 @@ def _apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     return _UPSTREAM_APPLY_ROPE(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 
-def _qk_norm_rope(norm, query, key, position_embeddings):
-    """``norm`` over each head of ``query`` and ``key`` (``[batch, seq, heads, head_dim]``), then RoPE unless the layer
-    is NoPE (``position_embeddings`` ``None``)."""
+def _qk_norm_rope(norm, query, key, position_embeddings, query_scale):
+    """``norm`` over each head of ``query`` and ``key`` (``[batch, seq, heads, head_dim]``), the query times
+    ``query_scale``, then RoPE unless the layer is NoPE (``position_embeddings`` ``None``)."""
     if not query.is_cuda:
-        query, key = norm(query), norm(key)
+        query, key = norm(query) * query_scale, norm(key)
         if position_embeddings is None:
             return query, key
         cos, sin = position_embeddings
         return _UPSTREAM_APPLY_ROPE(query, key, cos, sin, unsqueeze_dim=2)
     weight = norm.weight if norm.with_scale else None
     cos, sin = position_embeddings if position_embeddings is not None else (None, None)
-    return qk_norm_rope(query, key, weight, weight, cos, sin, norm.eps, norm.eps)
+    return qk_norm_rope(query, key, weight, weight, cos, sin, norm.eps, norm.eps, query_scale)
 
 
 @takes_legacy_cache_names
@@ -89,13 +89,13 @@ def _attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    # The q/k norm and RoPE run on contiguous [B, S, H, D] before the transpose, and qk_scale_factor folds into the
-    # attention scaling (RoPE is linear and attention scores are linear in Q).
+    # The q/k norm, qk_scale_factor and RoPE run on contiguous [B, S, H, D] before the transpose, as one launch.
     query_states, key_states = _qk_norm_rope(
         self.qk_norm,
         self.q_proj(hidden_states).view(hidden_shape),
         self.k_proj(hidden_states).view(hidden_shape),
         position_embeddings,
+        self.qk_scale_factor,
     )
     query_states, key_states = query_states.transpose(1, 2), key_states.transpose(1, 2)
     value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
@@ -114,7 +114,7 @@ def _attention_forward(
         value_states,
         attention_mask,
         dropout=self.attention_dropout if self.training else 0.0,
-        scaling=self.scaling * self.qk_scale_factor,
+        scaling=self.scaling,
         sliding_window=self.sliding_window,
         **kwargs,
     )

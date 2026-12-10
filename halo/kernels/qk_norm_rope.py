@@ -24,6 +24,7 @@ def _norm_rope_heads_fwd(
     cos,
     sin,
     eps,
+    scale,
     n_heads,
     HEAD_DIM: tl.constexpr,
     PAD_HEADS: tl.constexpr,
@@ -51,6 +52,9 @@ def _norm_rope_heads_fwd(
         w2 = tl.load(w_ptr + half + cols, mask=cols < half, other=0.0).to(tl.float32)
         y1 = (y1 * w1[None, :]).to(dtype)
         y2 = (y2 * w2[None, :]).to(dtype)
+    # The normalized head times a scale, rounded as a separate multiply rounds it; a scale of 1 changes no bit.
+    y1 = (y1 * scale).to(dtype)
+    y2 = (y2 * scale).to(dtype)
     if HAS_ROPE:
         tl.store(y_ptr + offsets, y1 * cos[None, :] - y2 * sin[None, :], mask=mask)
         tl.store(y_ptr + offsets + half, y2 * cos[None, :] + y1 * sin[None, :], mask=mask)
@@ -76,6 +80,7 @@ def _qk_norm_rope_fwd_kernel(
     cos_row_stride,
     q_eps,
     k_eps,
+    q_scale,
     n_q_heads,
     n_k_heads,
     HEAD_DIM: tl.constexpr,
@@ -102,6 +107,7 @@ def _qk_norm_rope_fwd_kernel(
         cos,
         sin,
         q_eps,
+        q_scale,
         n_q_heads,
         HEAD_DIM,
         PAD_Q_HEADS,
@@ -117,6 +123,7 @@ def _qk_norm_rope_fwd_kernel(
         cos,
         sin,
         k_eps,
+        1.0,
         n_k_heads,
         HEAD_DIM,
         PAD_K_HEADS,
@@ -138,6 +145,7 @@ def _norm_rope_heads_bwd(
     sin,
     dw1,
     dw2,
+    scale,
     n_heads,
     HEAD_DIM: tl.constexpr,
     PAD_HEADS: tl.constexpr,
@@ -161,6 +169,8 @@ def _norm_rope_heads_bwd(
     else:
         d1 = tl.load(dy_ptr + offsets, mask=mask, other=0.0)
         d2 = tl.load(dy_ptr + offsets + half, mask=mask, other=0.0)
+    d1 = (d1 * scale).to(dtype)
+    d2 = (d2 * scale).to(dtype)
     x1 = x1.to(tl.float32)
     x2 = tl.load(x_ptr + offsets + half, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.load(rstd_ptr + heads, mask=heads < n_heads, other=0.0)
@@ -200,6 +210,7 @@ def _qk_norm_rope_bwd_kernel(
     seq_len,
     cos_batch_stride,
     cos_row_stride,
+    q_scale,
     n_q_heads,
     n_k_heads,
     HEAD_DIM: tl.constexpr,
@@ -250,6 +261,7 @@ def _qk_norm_rope_bwd_kernel(
             sin,
             dqw1,
             dqw2,
+            q_scale,
             n_q_heads,
             HEAD_DIM,
             PAD_Q_HEADS,
@@ -268,6 +280,7 @@ def _qk_norm_rope_bwd_kernel(
             sin,
             dkw1,
             dkw2,
+            1.0,
             n_k_heads,
             HEAD_DIM,
             PAD_K_HEADS,
@@ -307,7 +320,7 @@ def _trig_strides(cos: torch.Tensor | None) -> tuple[int, int]:
 
 class _QKNormRope(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, q_weight, k_weight, cos, sin, q_eps, k_eps):
+    def forward(ctx, q, k, q_weight, k_weight, cos, sin, q_eps, k_eps, q_scale):
         batch, seq_len, n_q_heads, _ = q.shape
         rows = batch * seq_len
         q_out, k_out = torch.empty_like(q), torch.empty_like(k)
@@ -331,12 +344,14 @@ class _QKNormRope(torch.autograd.Function):
             cos_row_stride,
             q_eps,
             k_eps,
+            q_scale,
             n_q_heads,
             k.shape[2],
             **_launch_shape(q, k, q_weight, cos),
             num_warps=4,
         )
         ctx.save_for_backward(q, k, q_weight, k_weight, cos, sin, q_rstd, k_rstd)
+        ctx.q_scale = q_scale
         return q_out, k_out
 
     @staticmethod
@@ -366,6 +381,7 @@ class _QKNormRope(torch.autograd.Function):
             seq_len,
             cos_batch_stride,
             cos_row_stride,
+            ctx.q_scale,
             n_q_heads,
             k.shape[2],
             **_launch_shape(q, k, q_weight, cos),
@@ -375,7 +391,7 @@ class _QKNormRope(torch.autograd.Function):
         if ctx.needs_input_grad[2] or ctx.needs_input_grad[3]:
             dw = dw.sum(dim=0).to(q_weight.dtype)
             dq_weight, dk_weight = dw[:head_dim], dw[head_dim:]
-        return dq, dk, dq_weight, dk_weight, None, None, None, None
+        return dq, dk, dq_weight, dk_weight, None, None, None, None, None
 
 
 def qk_norm_rope(
@@ -387,13 +403,15 @@ def qk_norm_rope(
     sin: torch.Tensor | None,
     q_eps: float,
     k_eps: float,
+    q_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """RMSNorm each ``[head_dim]`` head of ``q`` and ``k`` (``[batch, seq, heads, head_dim]``, contiguous) by its weight,
     then rotate it by ``cos``/``sin`` (``[1 or batch, seq, head_dim]``, the half-split convention), returning tensors
     of ``q``'s and ``k``'s shapes. One launch replaces Liger's two norms and its RoPE, saving the same tensors. Both
-    weights ``None`` normalize without a scale; ``cos`` and ``sin`` ``None`` skip the rotation."""
+    weights ``None`` normalize without a scale; ``cos`` and ``sin`` ``None`` skip the rotation. ``q_scale``
+    multiplies each normalized query head before its rotation."""
     if (q_weight is None) != (k_weight is None) or (cos is None) != (sin is None):
         raise ValueError("qk_norm_rope takes both norm weights or neither, and both of cos and sin or neither.")
     if cos is not None:
         cos, sin = cos.contiguous(), sin.contiguous()
-    return _QKNormRope.apply(q.contiguous(), k.contiguous(), q_weight, k_weight, cos, sin, q_eps, k_eps)
+    return _QKNormRope.apply(q.contiguous(), k.contiguous(), q_weight, k_weight, cos, sin, q_eps, k_eps, q_scale)
