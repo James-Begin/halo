@@ -20,6 +20,7 @@ from halo.kernels.fused_glu import (
     _glu_forward,
     fused_glu_enabled,
 )
+from halo.kernels.triton_launch import cached_launch
 
 _FUSED_LORA_ENABLED = env_flag("HALO_FUSED_LORA", True)
 _ORIGINAL_PEFT_LORA_FORWARD = PeftLoraLinear.forward
@@ -60,6 +61,7 @@ def _philox4x_drop_lane(x_ptr, out_ptr, offs, n_elements, r, p, inv_keep):
     tl.store(out_ptr + offs, tl.where(r >= p, x * inv_keep, 0.0), mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_elements", "seed"])
 def _philox4x_drop_kernel(x_ptr, out_ptr, n_elements, p, inv_keep, seed, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
@@ -81,6 +83,7 @@ def _philox4x_drop_add_lane(dst_ptr, src_ptr, offs, n_elements, r, p, inv_keep):
     tl.store(dst_ptr + offs, dst + tl.where(r >= p, src * inv_keep, 0.0), mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_elements", "seed"])
 def _philox4x_drop_add_kernel(dst_ptr, src_ptr, n_elements, p, inv_keep, seed, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)

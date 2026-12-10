@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.triton_launch import cached_launch
+
 _MAX_NORM_BLOCK = 16384
 _SIGMOID_MUL_BLOCK = 1024
 _DW_MAX_GROUPS = 256
@@ -21,6 +23,7 @@ def _norm_block_and_warps(n_cols: int) -> tuple[int, int]:
     return block, 16
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _centered_rms_norm_fwd_kernel(
     x_ptr,
@@ -55,6 +58,7 @@ def _centered_rms_norm_fwd_kernel(
     tl.store(out_ptr + row * stride_out + cols, out, mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _centered_rms_norm_bwd_dx_kernel(
     x_ptr,
@@ -82,6 +86,7 @@ def _centered_rms_norm_bwd_dx_kernel(
     tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows", "n_groups"])
 def _centered_rms_norm_bwd_dx_dw_kernel(
     x_ptr,
@@ -266,6 +271,7 @@ def centered_rms_norm_residual_add(
     return residual + _centered_rms_norm_eager(x, weight, eps)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_elements"])
 def _sigmoid_mul_fwd_kernel(x_ptr, g_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -276,6 +282,7 @@ def _sigmoid_mul_fwd_kernel(x_ptr, g_ptr, out_ptr, n_elements, BLOCK: tl.constex
     tl.store(out_ptr + offsets, out.to(x.dtype), mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_elements"])
 def _sigmoid_mul_bwd_kernel(x_ptr, g_ptr, dy_ptr, dx_ptr, dg_ptr, n_elements, BLOCK: tl.constexpr):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)

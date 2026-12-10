@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import rsqrt
 
+from halo.kernels.triton_launch import cached_launch
+
 # Backward programs per SM: each loops over token rows and keeps its weight-gradient partial sums in registers.
 _BACKWARD_PROGRAMS_PER_SM = 4
 
@@ -63,6 +65,7 @@ def _norm_rope_heads_fwd(
         tl.store(y_ptr + offsets + half, y2, mask=mask)
 
 
+@cached_launch
 @triton.jit
 def _qk_norm_rope_fwd_kernel(
     q_ptr,
@@ -191,6 +194,7 @@ def _norm_rope_heads_bwd(
     return dw1, dw2
 
 
+@cached_launch
 @triton.jit
 def _qk_norm_rope_bwd_kernel(
     dq_out_ptr,

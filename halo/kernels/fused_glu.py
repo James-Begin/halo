@@ -14,6 +14,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.triton_launch import cached_launch
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,7 @@ def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP
 
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
 # its own binary, an unseen one between an EP dispatch and its combine.
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _glu_fwd_kernel(
     gate_ptr,
@@ -157,6 +159,7 @@ def _glu_fwd_kernel(
         tl.store(out_ptr + row * width + cols, out, mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_rows"])
 def _glu_bwd_kernel(
     gate_ptr,
@@ -274,6 +277,7 @@ def _glu_bwd_fused_lane(
         tl.store(dact_base_ptr + offs, act, mask=mask)
 
 
+@cached_launch
 @triton.jit(do_not_specialize=["n_elements", "seed"])
 def _glu_bwd_fused_lora_drop_kernel(
     gate_ptr,
