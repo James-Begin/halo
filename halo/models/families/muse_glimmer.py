@@ -1,5 +1,5 @@
 """Fused CUDA forward patches for Muse Glimmer: native RMSNorm, fused centered ``1 + w`` RMSNorm + residual add,
-fused GLU MLP, fused RoPE, contiguous QK norm before transpose, and fused attention output gating."""
+fused GLU MLP, the q/k norm and RoPE as one launch, and fused attention output gating."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.fused_lora import fused_glu_down_proj
 from halo.kernels.fused_muse_glimmer import centered_rms_norm, centered_rms_norm_residual_add, gated_sigmoid_mul
+from halo.kernels.qk_norm_rope import qk_norm_rope
 from halo.models.gradient_checkpointing import (
     patch_layer_forward,
     run_attn_block_with_selective_gc,
@@ -62,6 +63,20 @@ def _apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     return _UPSTREAM_APPLY_ROPE(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 
+def _qk_norm_rope(norm, query, key, position_embeddings):
+    """``norm`` over each head of ``query`` and ``key`` (``[batch, seq, heads, head_dim]``), then RoPE unless the layer
+    is NoPE (``position_embeddings`` ``None``)."""
+    if not query.is_cuda:
+        query, key = norm(query), norm(key)
+        if position_embeddings is None:
+            return query, key
+        cos, sin = position_embeddings
+        return _UPSTREAM_APPLY_ROPE(query, key, cos, sin, unsqueeze_dim=2)
+    weight = norm.weight if norm.with_scale else None
+    cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+    return qk_norm_rope(query, key, weight, weight, cos, sin, norm.eps, norm.eps)
+
+
 @takes_legacy_cache_names
 def _attention_forward(
     self,
@@ -74,16 +89,17 @@ def _attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    # Run QK norm on contiguous [B, S, H, D] before transposing and fold qk_scale_factor into attention scaling
-    # (RoPE is linear and attention scores are linear in Q).
-    query_states = self.qk_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-    key_states = self.qk_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+    # The q/k norm and RoPE run on contiguous [B, S, H, D] before the transpose, and qk_scale_factor folds into the
+    # attention scaling (RoPE is linear and attention scores are linear in Q).
+    query_states, key_states = _qk_norm_rope(
+        self.qk_norm,
+        self.q_proj(hidden_states).view(hidden_shape),
+        self.k_proj(hidden_states).view(hidden_shape),
+        position_embeddings,
+    )
+    query_states, key_states = query_states.transpose(1, 2), key_states.transpose(1, 2)
     value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
     gate_states = self.gate_proj(hidden_states)
-
-    if position_embeddings is not None:
-        cos, sin = position_embeddings
-        query_states, key_states = _apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
     if cache is not None:
         key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)

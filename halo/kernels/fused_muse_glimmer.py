@@ -244,9 +244,15 @@ def _centered_rms_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) 
     return (x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + eps) * (1.0 + weight.float())).type_as(x)
 
 
+def _takes_kernel(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """A CUDA row the kernel's block holds, with a plain local weight: a DTensor (tensor-parallel or still-sharded)
+    weight takes the eager path, whose ops dispatch through it."""
+    return x.is_cuda and x.shape[-1] <= _MAX_NORM_BLOCK and type(weight.data) is torch.Tensor
+
+
 def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """``(x * rsqrt(mean(x^2) + eps) * (1 + weight)).type_as(x)`` in one fp32-accumulating Triton kernel."""
-    if x.is_cuda and x.shape[-1] <= _MAX_NORM_BLOCK:
+    if _takes_kernel(x, weight):
         return _CenteredRMSNorm.apply(x, weight, eps)
     return _centered_rms_norm_eager(x, weight, eps)
 
@@ -255,7 +261,7 @@ def centered_rms_norm_residual_add(
     x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> torch.Tensor:
     """``residual + centered_rms_norm(x, weight, eps)`` in one kernel, avoiding the intermediate norm tensor."""
-    if x.is_cuda and x.shape[-1] <= _MAX_NORM_BLOCK:
+    if _takes_kernel(x, weight):
         return _CenteredRMSNormResidualAdd.apply(x, residual, weight, eps)
     return residual + _centered_rms_norm_eager(x, weight, eps)
 
