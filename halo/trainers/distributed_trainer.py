@@ -87,6 +87,7 @@ from halo.trainers.construction.training_args_overrides import (
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
+from halo.trainers.loop.module_walks import install_module_walks, installed_module_walks
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.parallelism.adapter_rules import (
@@ -637,6 +638,8 @@ class DistributedTrainerMixin(
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
+        if model is not None:
+            install_module_walks(model)
         self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
         self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
@@ -658,11 +661,8 @@ class DistributedTrainerMixin(
         )
         # Inputs still sit on CPU until super().training_step() calls _prepare_inputs(); read device off the model.
         selective_gc = getattr(self, "_selective_gc", None)
-        step_device = (
-            next((p.device for p in model.parameters()), torch.device("cpu"))
-            if model is not None
-            else torch.device("cpu")
-        )
+        walks = installed_module_walks(model) if model is not None else None
+        step_device = walks.parameters[0].device if walks is not None and walks.parameters else torch.device("cpu")
         step_scope = (
             selective_gc.step(
                 self.state.global_step,
@@ -715,6 +715,14 @@ class DistributedTrainerMixin(
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss
+
+    def _clip_grad_norm(self, model):
+        """transformers hands the clip ``model.parameters()``, a recursive walk; once the step has flattened the
+        model, the clip gets the trainable parameters off that flat tuple instead."""
+        walks = installed_module_walks(model)
+        if walks is None or self._has_mixed_mesh_grads(model):
+            return super()._clip_grad_norm(model)
+        return self.accelerator.clip_grad_norm_(walks.trainable_parameters(), self.args.max_grad_norm)
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first
