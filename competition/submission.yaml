@@ -82,10 +82,10 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 1978.7
-  value: 4458.6
+  baseline: 2059.5
+  value: 5037.6
   conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
-    warm-up launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 2.2533 (+125.33%):
+    warm-up launch per side, 3 interleaved repeats per side, base 71fadc48426797d70e9f69a90944587dd86d839a, gain 2.4460 (+144.60%):
     the geometric mean of the speedups of the 5 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 8k, batch 1 does not fit on the base; seq 8k, largest batch that fits (1) does not fit on the base; seq 16k, batch
     1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch 1 does not fit
@@ -95,13 +95,13 @@ result:
     (3) 75.5/59.0; seq 4k, batch 1 66.7/56.4; seq 4k, largest batch that fits (1) 66.7/56.4; seq 8k, batch 1 -/62.2; seq 8k,
     largest batch that fits (1) -/62.2; seq 16k, batch 1 -/75.1; seq 16k, largest batch that fits (1) -/75.1; seq 32k, batch
     1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end of step 1, base/head: seq 1k, batch
-    1 44.0/40.6; seq 1k, largest batch that fits (6) 45.7/40.7; seq 2k, batch 1 43.9/41.9; seq 2k, largest batch that fits
-    (3) 45.7/41.3; seq 4k, batch 1 44.0/40.8; seq 4k, largest batch that fits (1) 44.0/40.8; seq 8k, batch 1 -/41.5; seq 8k,
-    largest batch that fits (1) -/41.5; seq 16k, batch 1 -/42.9; seq 16k, largest batch that fits (1) -/42.9; seq 32k, batch
+    1 36.6/33.9; seq 1k, largest batch that fits (6) 38.6/34.4; seq 2k, batch 1 36.7/34.8; seq 2k, largest batch that fits
+    (3) 38.3/35.3; seq 4k, batch 1 37.6/34.9; seq 4k, largest batch that fits (1) 37.6/34.9; seq 8k, batch 1 -/35.6; seq 8k,
+    largest batch that fits (1) -/35.6; seq 16k, batch 1 -/37.0; seq 16k, largest batch that fits (1) -/37.0; seq 32k, batch
     1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start of the measured window, base/head:
-    seq 1k, batch 1 47.6/43.0; seq 1k, largest batch that fits (6) 56.1/44.0; seq 2k, batch 1 48.0/44.4; seq 2k, largest batch
-    that fits (3) 55.9/44.7; seq 4k, batch 1 51.0/43.5; seq 4k, largest batch that fits (1) 51.0/43.5; seq 8k, batch 1 -/46.2;
-    seq 8k, largest batch that fits (1) -/46.2; seq 16k, batch 1 -/52.2; seq 16k, largest batch that fits (1) -/52.2; seq
+    seq 1k, batch 1 39.7/35.8; seq 1k, largest batch that fits (6) 49.0/37.7; seq 2k, batch 1 40.6/36.8; seq 2k, largest batch
+    that fits (3) 48.4/38.8; seq 4k, batch 1 44.6/37.5; seq 4k, largest batch that fits (1) 44.6/37.5; seq 8k, batch 1 -/40.2;
+    seq 8k, largest batch that fits (1) -/40.2; seq 16k, batch 1 -/46.3; seq 16k, largest batch that fits (1) -/46.3; seq
     32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median and range and the
     head''s median, printed and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch that fits (6) 0.3
     (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (3) 0.2 (0.2 to 0.2)/0.2; seq
@@ -115,23 +115,23 @@ result:
     seq 4k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 1141.4
-    value: 1690.3
+    baseline: 1337.7
+    value: 2173.1
   - label: seq 1k, largest batch that fits (6)
-    baseline: 2360.5
-    value: 7373.3
+    baseline: 2362.7
+    value: 7495.8
   - label: seq 2k, batch 1
-    baseline: 2005.7
-    value: 3277.6
+    baseline: 2077.9
+    value: 4298.8
   - label: seq 2k, largest batch that fits (3)
-    baseline: 2415.0
-    value: 7064.0
+    baseline: 2419.8
+    value: 7159.9
   - label: seq 4k, batch 1
-    baseline: 2324.2
-    value: 6106.5
+    baseline: 2331.8
+    value: 6470.7
   - label: seq 4k, largest batch that fits (1)
-    baseline: 2324.2
-    value: 6106.5
+    baseline: 2331.8
+    value: 6470.7
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -209,7 +209,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json"]
 agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Antigravity", model: "Claude Opus 5.5"}, {name: "Claude Code", model: "Claude Opus 5.5"}]
-notes: "Measured on 1x NVIDIA H100 80GB HBM3 (Google Cloud a3-highgpu-1g) in a judge-style container (read-only root and model cache, --network none) with public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48. All 5 points that fit on the base passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 2.2533x, +125.33%, 5/5 outside noise, 240/240 optimizer updates matched). The base runs out of memory from seq 8k up on 80 GB; the head fits 8k and 16k (not counted)."
+notes: "Measured on 1x NVIDIA H100 80GB HBM3 (Google Cloud a3-highgpu-1g) in a judge-style container (read-only root and model cache, --network none) with public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48. All 5 points that fit on the base passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 2.4460x, +144.60%, 5/5 outside noise, 240/240 optimizer updates matched). The base runs out of memory from seq 8k up on 80 GB; the head fits 8k and 16k (not counted)."
 limitations: "The Triton FlashAttention-2 kernel handles unpadded single-document causal rows with query.shape[2] == key.shape[2], bf16/fp16 inputs and head_dim <= 128; padded batches, packed multi-document rows (detected via non-consecutive position_ids), fp32 inputs and KV-cache decode fall back to FlexAttention or eager attention. Dynamic short convolution falls back to eager above head_dim 256. The fused LoRA path covers a frozen nn.Linear base with one active adapter and no DoRA, and falls back to PEFT's forward otherwise."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
