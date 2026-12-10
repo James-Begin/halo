@@ -27,6 +27,7 @@ At 1,024 tokens a step is bound by the host: the GPU waits on Python and on the 
 ### Shared Halo training-loop code
 
 - `halo/kernels/fused_lora.py` and `halo/kernels/fused_glu.py`: frozen-base PEFT LoRA in cuBLAS `addmm_` epilogues, with the LoRA scale folded into the backward GEMMs, for the LoRA row `qwen3-4b-sft-lora-1gpu`.
+- `halo/trainers/loop/module_walks.py` and `halo/trainers/distributed_trainer.py`: transformers calls `model.train()` before every step, `model.zero_grad()` after every optimizer step and hands the clip `model.parameters()`, each a recursive walk over every submodule. The first step flattens the modules and parameters once and the three calls read those tuples; `train` returns at once when every module is already in the mode. Worth +1.9% at `seq 1k, batch 1` here and about 3% on the Inkling row.
 - `halo/models/selective_gc.py` and `halo/models/gradient_checkpointing.py`: memory-aware selective checkpointing, opt-in through `HALO_SELECTIVE_GC=1` and off in every measurement here.
 
 ### CPU data processing and tokenization
@@ -39,32 +40,32 @@ At 1,024 tokens a step is bound by the host: the GPU waits on Python and on the 
 
 ### Full fine-tuning on 1x NVIDIA H100 (`qwen3-4b-sft-1gpu`)
 
-Measured with `compare.py run qwen3-4b-sft-1gpu` on one NVIDIA H100 80GB HBM3, a Google Cloud `a3-highgpu-1g`. The base is commit `71fadc48426797d70e9f69a90944587dd86d839a` and the head is commit `3f8e5cd255e4`. Each side ran 100 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. The container was set up as a judge would run it: read-only root, clone and model cache, `--network none`, a tmpfs `/tmp` and a fresh `HOME`.
+Measured with `compare.py run qwen3-4b-sft-1gpu` on one NVIDIA H100 80GB HBM3, a Google Cloud `a3-highgpu-1g`. The base is commit `71fadc48426797d70e9f69a90944587dd86d839a` and the head is commit `e43bcbb5e0b5`. Each side ran 100 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. The container was set up as a judge would run it: read-only root, clone and model cache, `--network none`, a tmpfs `/tmp` and a fresh `HOME`.
 
-Geometric mean throughput across the 7 points both sides fit rose from 14,891.1 to 17,121.2 tokens/s/GPU, a gain of 1.1498x or +14.98%, with all 7 points outside noise. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `398/398` optimizer parameter updates. The gain is largest where the host sets the step time, 1.587x at `seq 1k, batch 1` and 1.246x at `seq 2k, batch 1`, and 5 to 7% where the GPU does. The base runs out of memory at `seq 16k, batch 1` on the 80 GB card; the head fits it at 75.2 GiB, which does not count, and it holds less peak memory than the base at every point both fit.
+Geometric mean throughput across the 7 points both sides fit rose from 15,543.3 to 17,649.4 tokens/s/GPU, a gain of 1.1355x or +13.55%, with all 7 points outside noise. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `398/398` optimizer parameter updates. The gain is largest where the host sets the step time, 1.517x at `seq 1k, batch 1` and 1.235x at `seq 2k, batch 1`, and 5 to 7% where the GPU does. The base runs out of memory at `seq 16k, batch 1` on the 80 GB card; the head fits it at 75.2 GiB, which does not count, and it holds less peak memory than the base at every point both fit.
 
-The submitted tip adds only this page, the manifest and `competition/results/result.json` to that commit. One base launch of the run lost its GPU when the VM's daily apt job reloaded systemd; that launch was rerun and the run resumed from the launches already finished, as `compare.py` allows.
+The submitted tip adds only this page, the manifest and the three `competition/results/*.json` files to that commit.
 
 | Point | Base tok/s/GPU | Head tok/s/GPU | Speedup | Base GiB | Head GiB |
 |---|---:|---:|---:|---:|---:|
-| seq 1k, batch 1 | 6,837.9 | 10,853.4 | 1.587x | 31.5 | 30.8 |
-| seq 1k, batch 12 | 20,316.1 | 21,621.3 | 1.064x | 78.4 | 62.7 |
-| seq 2k, batch 1 | 12,743.9 | 15,879.8 | 1.246x | 31.8 | 30.8 |
-| seq 2k, batch 6 | 19,595.1 | 20,844.9 | 1.064x | 78.4 | 62.7 |
-| seq 4k, batch 1 | 16,103.4 | 17,222.3 | 1.069x | 41.1 | 37.8 |
-| seq 4k, batch 3 | 18,425.9 | 19,485.4 | 1.058x | 78.4 | 62.7 |
-| seq 8k, batch 1 | 15,773.9 | 16,544.2 | 1.049x | 59.8 | 50.2 |
-| seq 16k, batch 1 | OOM | 14,134.5 | not counted | - | 75.2 |
+| seq 1k, batch 1 | 7,903.4 | 11,856.9 | 1.500x | 31.5 | 30.8 |
+| seq 1k, batch 12 | 20,663.5 | 21,952.2 | 1.062x | 78.4 | 62.7 |
+| seq 2k, batch 1 | 13,545.2 | 16,393.8 | 1.210x | 31.8 | 30.8 |
+| seq 2k, batch 6 | 19,961.4 | 21,152.2 | 1.060x | 78.4 | 62.7 |
+| seq 4k, batch 1 | 16,496.1 | 17,738.1 | 1.075x | 41.1 | 37.8 |
+| seq 4k, batch 3 | 18,725.9 | 19,769.9 | 1.056x | 78.4 | 62.7 |
+| seq 8k, batch 1 | 16,068.8 | 16,854.6 | 1.049x | 59.8 | 50.2 |
+| seq 16k, batch 1 | OOM | 14,331.4 | not counted | - | 75.2 |
 | seq 32k, batch 1 | OOM | OOM | - | - | - |
 
 ### CPU data processing and tokenization on 16 pinned CPUs
 
-Both CPU rows were measured on Modal Sandboxes from head commit `85dd480cd2a8` against the same base, with 3 interleaved repeats and one discarded warm-up launch per side. Every repeat passed `inputs`, `batch_digests`, `cold_launches`, and `whole_launch`, with bit-identical output digests. Since that commit the C encoder library loads from a memfd when `/tmp` is mounted noexec, and `awkward` became an optional import. Both rows were rerun with those changes on Dec 8, in a `--read-only --tmpfs /tmp` container on 16 pinned AMD EPYC 9R14 CPUs, and passed every check, at 66.2x and 15.6x.
+Both CPU rows were measured from head commit `5dc5aa4b448f`, the same code as the GPU record, against the same base, with 3 interleaved repeats and one discarded warm-up launch per side. The container ran as a judge would run it: read-only root, a tmpfs `/tmp`, a fresh `HOME`, and 16 pinned AMD EPYC 9R14 CPUs on an AWS `c7a.8xlarge`. Every repeat passed `inputs`, `batch_digests`, `cold_launches`, and `whole_launch`, with bit-identical output digests.
 
 | Reference Row | Base | Head | Speedup | Artifact |
 |---|---:|---:|---:|---|
-| `qwen3-4b-data-processing-cpu16` | 3,312.9 rows/s | 141,242.9 rows/s | 42.634x (+4,163.4%) | `competition/results/data-processing-result.json` |
-| `qwen3-4b-tokenization-cpu16` | 3,832,639.6 text-tok/s | 48,365,776.9 text-tok/s | 12.619x (+1,161.9%) | `competition/results/tokenization-result.json` |
+| `qwen3-4b-data-processing-cpu16` | 3,135.8 rows/s | 210,970.5 rows/s | 67.278x (+6,627.8%) | `competition/results/data-processing-result.json` |
+| `qwen3-4b-tokenization-cpu16` | 3,577,451.5 text-tok/s | 57,261,762.3 text-tok/s | 16.006x (+1,500.6%) | `competition/results/tokenization-result.json` |
 
 ## How to reproduce
 
