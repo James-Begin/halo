@@ -9,9 +9,10 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 - Category: data-processing
 - Reference row: nemotron-3.5-lightning-data-processing-cpu16
-- Best-use tracks: none
+- Best-use tracks: lovable
+- Writeup: https://halo-optimization-atlas.lovable.app/opt-nemotron
 - Team lead: @James-Begin
-- Branch of the public fork that holds the final code: opt-nemotron
+- Branch of the public fork that holds the final code: opt-nemotron-next
 
 ## What changed and why
 
@@ -41,7 +42,7 @@ interleaved cold repeats per side after one discarded warm-up, deterministic wit
   54.92x gain, exact batch digest match.
 - Companion tokenization row `nemotron-3.5-lightning-tokenization-cpu16`: 4198188.2 to 64047271.1 tok/s, gain 15.2559 across 3 repeats on AMD `c7a.8xlarge`;
   4350663.7 to 49147258.3 tok/s, 11.30x gain, 1-repeat on Intel `c7i.8xlarge`.
-- Across all 8 kit models on this codebase: 51.19x to 67.68x on `data-processing-cpu16` and 8.48x to 15.54x on
+- Across all 8 kit models on this codebase: 50.36x to 67.68x on `data-processing-cpu16` and 8.48x to 15.54x on
   `tokenization-cpu16` on AMD `c7a`, and 44.27x to 56.44x and 7.54x to 12.14x on Intel `c7i`. Audits found 0 token-ID
   mismatches across all 1,112,064 non-surrogate Unicode code points and 108/108 hidden edge-case checks matching base
   `71fadc48`.
@@ -53,6 +54,12 @@ HALO_RAW_TEXT_GIGATOKEN=1 python scripts/benchmarks/reference/compare.py measure
 ```
 
 Runs on 16 CPUs with no GPU; about 1 minute from an empty cache, download included.
+
+## Platforms used
+
+- AWS EC2 `c7a.8xlarge` (16 pinned AMD EPYC 9R14 CPUs): ran the submitted 3-repeat `compare.py run` data-processing and tokenization benchmarks, the 8-model verification sweep, and the Unicode/edge-case parity audits.
+- AWS EC2 `c7i.8xlarge` (16 pinned Intel Xeon Platinum 8488C CPUs): ran cross-architecture Intel verification benchmarks.
+- Lovable: built and hosts the public interactive writeup, Nemotron 3.5 Lightning CPU data-pipeline schematic, and annotated diff viewer at https://halo-optimization-atlas.lovable.app/opt-nemotron (source: https://github.com/James-Begin/halo-systems-explorer).
 
 ## What it builds on
 
