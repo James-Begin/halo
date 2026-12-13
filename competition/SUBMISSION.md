@@ -9,9 +9,10 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: google/gemma-4-26B-A4B-it
 - Category: data-processing
 - Reference row: gemma4-26b-a4b-data-processing-cpu16
-- Best-use tracks: none
+- Best-use tracks: lovable
+- Writeup: https://halo-optimization-atlas.lovable.app/opt-gemma
 - Team lead: @James-Begin
-- Branch of the public fork that holds the final code: opt-gemma
+- Branch of the public fork that holds the final code: opt-gemma-next
 
 ## What changed and why
 
@@ -41,7 +42,7 @@ interleaved cold repeats per side after one discarded warm-up, deterministic wit
   44.27x gain, exact batch digest match.
 - Companion tokenization row `gemma4-26b-a4b-tokenization-cpu16`: 3411223.0 to 29219667.2 tok/s, gain 8.5657 across 3 repeats on AMD `c7a.8xlarge`;
   3355099.2 to 25285135.6 tok/s, 7.54x gain, 1-repeat on Intel `c7i.8xlarge`.
-- Across all 8 kit models on this codebase: 51.19x to 67.68x on `data-processing-cpu16` and 8.48x to 15.54x on
+- Across all 8 kit models on this codebase: 50.36x to 67.68x on `data-processing-cpu16` and 8.48x to 15.54x on
   `tokenization-cpu16` on AMD `c7a`, and 44.27x to 56.44x and 7.54x to 12.14x on Intel `c7i`. Audits found 0 token-ID
   mismatches across all 1,112,064 non-surrogate Unicode code points and 108/108 hidden edge-case checks matching base
   `71fadc48`.
@@ -53,6 +54,12 @@ HALO_RAW_TEXT_GIGATOKEN=1 python scripts/benchmarks/reference/compare.py measure
 ```
 
 Runs on 16 CPUs with no GPU; about 1 minute from an empty cache, download included.
+
+## Platforms used
+
+- AWS EC2 `c7a.8xlarge` (16 pinned AMD EPYC 9R14 CPUs): ran the submitted 3-repeat `compare.py run` data-processing and tokenization benchmarks, the 8-model verification sweep, and the Unicode/edge-case parity audits.
+- AWS EC2 `c7i.8xlarge` (16 pinned Intel Xeon Platinum 8488C CPUs): ran cross-architecture Intel verification benchmarks.
+- Lovable: built and hosts the public interactive writeup, Gemma 4 26B-A4B CPU data-pipeline schematic, and annotated diff viewer at https://halo-optimization-atlas.lovable.app/opt-gemma (source: https://github.com/James-Begin/halo-systems-explorer).
 
 ## What it builds on
 
