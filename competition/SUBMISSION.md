@@ -6,7 +6,8 @@
 - Model: `thinkingmachines/Inkling-2-Mini`
 - Category: `sft-step-time`
 - Reference row: `inkling2-mini-sft-lora-1gpu`
-- Best-use tracks: `modal`
+- Best-use tracks: `modal`, `lovable`
+- Writeup: https://halo-optimization-atlas.lovable.app/opt-inkling
 - Team lead: `@James-Begin`
 - Branch of the public fork that holds the final code: `opt-inkling-gpu`
 
@@ -58,7 +59,7 @@ The submitted tip adds only this page, the manifest and `competition/results/res
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-Needs one NVIDIA H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one launch takes about a minute.
+Needs one NVIDIA H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one launch takes about a minute warm (~6 minutes cold with model download).
 
 ## Platforms used
 
@@ -66,6 +67,7 @@ Needs one NVIDIA H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one lau
 - Google Cloud Compute Engine: one spot `n2-standard-16` ran the full `pytest -m cpu` suite of the submitted code in the same image.
 - Modal Sandboxes and Volume v2: ran H200 development runs and the earlier 3-repeat H200 benchmark, which took about 3.3 GPU-hours and $15 of Modal credits on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`.
 - HuggingFace Jobs: ran earlier H200 development iterations and `cpu-upgrade` `ruff` and `pytest -m cpu` runs.
+- Lovable: built and hosts the public interactive writeup, Inkling-2 architecture schematic, and annotated diff viewer at https://halo-optimization-atlas.lovable.app/opt-inkling (source: https://github.com/James-Begin/halo-systems-explorer).
 
 ## What it builds on
 
