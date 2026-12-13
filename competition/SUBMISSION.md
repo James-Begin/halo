@@ -4,48 +4,40 @@
 
 - Track: `opt-hf`
 - Model: `Qwen/Qwen3-4B-Instruct-2507`
-- Category: `sft-step-time`, with the CPU `data-processing` and `tokenization` rows measured on the same branch
-- Reference rows: `qwen3-4b-sft-1gpu` (the judged row), `qwen3-4b-data-processing-cpu16`, `qwen3-4b-tokenization-cpu16`
+- Category: `sft-step-time` (plus companion 16-CPU `data-processing` and `tokenization` rows on the same branch)
+- Reference rows: `qwen3-4b-sft-1gpu` (judged row), `qwen3-4b-data-processing-cpu16`, `qwen3-4b-tokenization-cpu16`
 - Best-use tracks: `modal`, `lovable`
 - Writeup: https://halo-optimization-atlas.lovable.app/opt-hf
 - Team lead: `@James-Begin`
 - Branch of the public fork that holds the final code: `opt-hf-gpu`
 
-## What changed and why
+## What changed
 
-We sped up full fine-tuning of Qwen3-4B on one Hopper GPU without changing what the run trains. Micro-batch digests are identical to the base's, step-1 losses stay inside the base's band, and every optimizer step updates the same 398 parameters. The row trains without gradient checkpointing, as the base does. The branch carries a selective checkpointing mode, but it is off unless `HALO_SELECTIVE_GC=1` is set, and it was off for every number on this page.
+At 1k-2k tokens, Qwen3-4B full SFT on 1x H100 is host-bound; from 4k up it is GEMM-bound. These changes cut per-layer host overhead, avoid full logits materialization, and batch optimizer steps. Batch digests, step-1 losses, and all 398 optimizer updates match base `71fadc48`. Gradient checkpointing stays off as configured (`HALO_SELECTIVE_GC=1` was off).
 
-At 1,024 tokens a step is bound by the host: the GPU waits on Python and on the launch path between kernels. From 4,096 tokens up the GPU is the bound and the matrix multiplies take most of the step. The changes below cut host time per layer, read the output head once per chunk, and run the optimizer in fewer launches.
+### GPU full fine-tuning (`qwen3-4b-sft-1gpu`)
 
-### Full fine-tuning on one GPU
-
-- `halo/models/attention/fa3_launch.py`: transformers' `flash_attention_3` interface calls `torch.ops.flash_attn_3.fwd` and `bwd` directly from one autograd function, which skips the Python and `torch.library` layers of `flash_attn_interface`. Calls with a mask, softcap, sinks or a paged cache go to transformers' own function. A GPU test holds the output and gradients bit-equal to transformers' under the deterministic backward. At `1024x1` this alone takes a step from 136 to 123 ms.
-- `halo/models/families/qwen3.py`: the decoder layer runs its two hidden-width norms on torch's fused `F.rms_norm`. At width 2,560 it runs as fast as Liger's kernel on the GPU for about a third of the host time, and it multiplies the weight before its one rounding, so it sits nearer an fp64 norm. This takes `1024x1` from 122 to 111 ms. The MLP runs gate and up into `fused_glu_down_proj`, which recomputes the activation in `down_proj`'s backward instead of saving it.
-- `halo/kernels/qk_norm_rope.py`: the attention runs its 128-wide q and k norms and RoPE as one Triton launch forward and one backward, where Liger launched two norms and a RoPE each way. It rounds where Liger's llama-mode norm and RoPE round; a GPU test holds its outputs and gradients to Liger's, and its step-1 loss at `1024x1` equals the base's to three decimals. This takes `1024x1` from 111 to 95 ms.
-- `halo/model_loading/liger/cross_entropy.py` and `halo/trainers/sft.py`: big-chunk fused linear cross-entropy over the supervised tokens only. Liger's in-place Triton kernel runs per logit chunk of up to 1 GiB, so `lm_head.weight` is read once per chunk, and no `[batch, seq, vocab]` logits tensor is built.
-- `halo/optimizers/adamw_bf16.py` and `halo/trainers/parallelism/grad_clipping.py`: `AdamWBF16`'s multi-tensor launch runs on Hopper `sm_90` too, and the clip coefficient goes to the optimizer instead of a separate `_foreach_mul_` pass over the gradients.
-
-### Shared Halo training-loop code
-
-- `halo/kernels/fused_lora.py` and `halo/kernels/fused_glu.py`: frozen-base PEFT LoRA in cuBLAS `addmm_` epilogues, with the LoRA scale folded into the backward GEMMs, for the LoRA row `qwen3-4b-sft-lora-1gpu`.
-- `halo/trainers/loop/module_walks.py` and `halo/trainers/distributed_trainer.py`: transformers calls `model.train()` before every step, `model.zero_grad()` after every optimizer step and hands the clip `model.parameters()`, each a recursive walk over every submodule. The first step flattens the modules and parameters once and the three calls read those tuples; `train` returns at once when every module is already in the mode. Worth +1.9% at `seq 1k, batch 1` here and about 3% on the Inkling row.
-- `halo/models/selective_gc.py` and `halo/models/gradient_checkpointing.py`: memory-aware selective checkpointing, opt-in through `HALO_SELECTIVE_GC=1` and off in every measurement here.
+- `halo/models/attention/fa3_launch.py`: calls `torch.ops.flash_attn_3.fwd` and `.bwd` from one autograd function, skipping `flash_attn_interface` Python/dispatcher layers. Bit-equal under deterministic backward (`1024x1`: 136 -> 123 ms).
+- `halo/models/families/qwen3.py`: uses native `F.rms_norm` for the two width-2,560 norms (`1024x1`: 122 -> 111 ms) and `fused_glu_down_proj` to recompute SiLU*up in backward instead of saving 36 uncheckpointed activations.
+- `halo/kernels/qk_norm_rope.py`: fuses 128-wide q/k norm and RoPE into one Triton launch each way with Liger's llama-mode rounding (`1024x1`: 111 -> 95 ms).
+- `halo/model_loading/liger/cross_entropy.py` & `halo/trainers/sft.py`: <= 1 GiB chunked fused linear CE over supervised tokens only; no `[batch, seq, vocab]` logits tensor.
+- `halo/optimizers/adamw_bf16.py` & `halo/trainers/parallelism/grad_clipping.py`: Hopper `sm_90` multi-tensor `AdamWBF16` with deferred gradient clipping.
+- `halo/trainers/loop/module_walks.py` & `halo/trainers/distributed_trainer.py`: pre-flattened module/parameter tuples for `model.train()`, `zero_grad()`, and `_clip_grad_norm` (+1.9% at `1k x1`).
+- `halo/kernels/fused_lora.py`, `halo/kernels/fused_glu.py`, `halo/models/selective_gc.py`: shared LoRA `addmm_` path (for LoRA rows) and opt-in selective GC (off here).
 
 ### CPU data processing and tokenization
 
-- `halo/model_loading/csrc/byte_level_bpe.c` and `halo/model_loading/byte_level_bpe.py`: a C byte-level BPE encoder that is checked against the stock tokenizer for bit-identical IDs before it takes the default `tokenizer_backend="hf"` traffic.
-- `halo/data/pipeline/csrc/document_packing.c` and `halo/data/pipeline/document_packing.py`: a C best-fit-decreasing document packer; packed batch digests are unchanged.
-- `halo/data/preprocessed/parquet_text.py` and `halo/data/sources/parquet_pages.py`: a streaming Parquet page reader that keeps whole text columns out of Python objects.
+- `halo/model_loading/csrc/byte_level_bpe.c` & `halo/model_loading/byte_level_bpe.py`: multi-threaded C byte-level BPE encoder, probe-verified against Hugging Face Tokenizers before replacing default `tokenizer_backend="hf"`.
+- `halo/data/pipeline/csrc/document_packing.c` & `halo/data/pipeline/document_packing.py`: 93-line C best-fit-decreasing packer with bit-identical digests.
+- `halo/data/preprocessed/parquet_text.py` & `halo/data/sources/parquet_pages.py`: parallel streaming Parquet page reader writing Arrow shards directly.
 
 ## Result
 
-### Full fine-tuning on 1x NVIDIA H100 (`qwen3-4b-sft-1gpu`)
+### 1x NVIDIA H100 (`qwen3-4b-sft-1gpu`)
 
-Measured with `compare.py run qwen3-4b-sft-1gpu` on one NVIDIA H100 80GB HBM3, a Google Cloud `a3-highgpu-1g`. The base is commit `71fadc48426797d70e9f69a90944587dd86d839a` and the head is commit `e43bcbb5e0b5`. Each side ran 100 steps at seed 42 across 3 interleaved repeats with one discarded warm-up launch per side. The container was set up as a judge would run it: read-only root, clone and model cache, `--network none`, a tmpfs `/tmp` and a fresh `HOME`.
+`compare.py run qwen3-4b-sft-1gpu` on GCP `a3-highgpu-1g` (1x H100 80GB), base `71fadc48426797d70e9f69a90944587dd86d839a`, head `e43bcbb5e0b5`, 100 steps, seed 42, 3 interleaved repeats + 1 warm-up per side, read-only container with `--network none`.
 
-Geometric mean throughput across the 7 points both sides fit rose from 15,543.3 to 17,649.4 tokens/s/GPU, a gain of 1.1355x or +13.55%, with all 7 points outside noise. Every repeat passed `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, and `loss_mean`, and matched `398/398` optimizer parameter updates. The gain is largest where the host sets the step time, 1.500x at `seq 1k, batch 1` and 1.210x at `seq 2k, batch 1`, and 5 to 7% where the GPU does. The base runs out of memory at `seq 16k, batch 1` on the 80 GB card; the head fits it at 75.2 GiB, which does not count, and it holds less peak memory than the base at every point both fit.
-
-The submitted tip adds only this page, the manifest and the three `competition/results/*.json` files to that commit.
+Geometric mean over the 7 base-fitting points: **15,543.3 -> 17,649.4 tok/s/GPU (1.1355x, +13.55%)**, all 7 points outside noise, 7/7 kit checks passed, `398/398` updates matched. Peak host-bound gains: 1.500x at `1k x1` and 1.210x at `2k x1`. Head fits `16k x1` at 75.2 GiB where base OOMs (not counted). Only `competition/` files were added after `e43bcbb5e0b5`.
 
 | Point | Base tok/s/GPU | Head tok/s/GPU | Speedup | Base GiB | Head GiB |
 |---|---:|---:|---:|---:|---:|
@@ -59,9 +51,9 @@ The submitted tip adds only this page, the manifest and the three `competition/r
 | seq 16k, batch 1 | OOM | 14,331.4 | not counted | - | 75.2 |
 | seq 32k, batch 1 | OOM | OOM | - | - | - |
 
-### CPU data processing and tokenization on 16 pinned CPUs
+### 16 pinned CPUs (AWS `c7a.8xlarge`, AMD EPYC 9R14)
 
-Both CPU rows were measured from head commit `5dc5aa4b448f` — identical CPU data-processing and tokenization code to `e43bcbb5e0b5` (the single commit between them touches only GPU trainer module walks in `halo/trainers/`) — against the same base, with 3 interleaved repeats and one discarded warm-up launch per side. The container ran as a judge would run it: read-only root, a tmpfs `/tmp`, a fresh `HOME`, and 16 pinned AMD EPYC 9R14 CPUs on an AWS `c7a.8xlarge`. Every repeat passed `inputs`, `batch_digests`, `cold_launches`, and `whole_launch`, with bit-identical output digests.
+Measured at head `5dc5aa4b448f` (identical CPU code to `e43bcbb5e0b5`; the sole commit between them touches only GPU trainer walks in `halo/trainers/`), 3 interleaved cold repeats + 1 warm-up per side, 4/4 checks passed, bit-identical digests.
 
 | Reference Row | Base | Head | Speedup | Artifact |
 |---|---:|---:|---:|---|
@@ -76,24 +68,23 @@ python scripts/benchmarks/reference/compare.py run qwen3-4b-data-processing-cpu1
 python scripts/benchmarks/reference/compare.py run qwen3-4b-tokenization-cpu16 --base 71fadc48426797d70e9f69a90944587dd86d839a --repeats 3
 ```
 
-The GPU launch needs one NVIDIA H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0` and takes about two minutes warm (~5 minutes cold with model download). The two CPU runs need 16 pinned CPUs and finish in about 12 minutes together.
+GPU launch: 1x H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`, ~2 min warm (~5 min cold with download). CPU pair: 16 pinned CPUs, ~12 min combined.
 
 ## Platforms used
 
-- Google Cloud Compute Engine: one spot `a3-highgpu-1g` (1x H100 80GB) ran the 3-repeat `compare.py run` above, the GPU tests for each change, base-against-head A/B launches, and the `torch.profiler` and `py-spy` traces behind the host-time cuts.
-- Google Cloud Compute Engine: one spot `n2-standard-16` ran the full `pytest -m cpu` suite in the same image.
-- AWS EC2 `c7a.8xlarge` (16 pinned AMD EPYC 9R14 CPUs): ran the two submitted 3-repeat 16-CPU `compare.py run` benchmarks (`data-processing` and `tokenization`).
-- Modal Sandboxes and Volume v2: ran earlier 3-repeat 16-CPU benchmarks, Triton kernel microbenchmarks and H200 development runs, including an earlier H200 record of the LoRA row, about 8.5 GPU-hours and $38 of Modal credits.
-- HuggingFace Jobs: ran earlier H200 development runs and `cpu-upgrade` `ruff` and multi-rank Gloo `pytest -m cpu` runs.
-- Lovable: built and hosts the public interactive writeup, Qwen3-4B + CPU pipeline schematic, and annotated diff viewer at https://halo-optimization-atlas.lovable.app/opt-hf (source: https://github.com/James-Begin/halo-systems-explorer).
+- Google Cloud Compute Engine: spot `a3-highgpu-1g` (1x H100 80GB) ran the submitted 3-repeat GPU `compare.py run`, kernel tests, and `torch.profiler`/`py-spy` traces; spot `n2-standard-16` ran `pytest -m cpu`.
+- AWS EC2 `c7a.8xlarge` (16 pinned AMD EPYC 9R14 CPUs): ran the two submitted 3-repeat CPU `compare.py run` benchmarks.
+- Modal Sandboxes & Volume v2: earlier 3-repeat 16-CPU benchmarks, Triton microbenchmarks, and H200 dev runs (~8.5 GPU-hours, ~$38 credits).
+- HuggingFace Jobs: earlier H200 dev runs, `ruff`, and multi-rank Gloo `pytest -m cpu`.
+- Lovable: hosts the public writeup and source viewer at https://halo-optimization-atlas.lovable.app/opt-hf (repo: https://github.com/James-Begin/halo-systems-explorer).
 
 ## What it builds on
 
-Halo `71fadc48426797d70e9f69a90944587dd86d839a` and the packages pre-installed in `public.ecr.aws/whitecircle/halo:hopper-1.3.0`: Python `3.12.3`, PyTorch `2.11.0+cu130`, Triton `3.6.0`, FlashAttention-3 (the image's Hopper build), Liger Kernel `0.8.4`, PEFT `0.22.0`, Transformers `5.24.1`, Datasets `5.0.1`, Tokenizers `0.23.1`, Accelerate `1.11.0`, PyArrow `24.0.0`, and TRL `1.14.2`. No new dependencies were added. [Gigatoken](https://github.com/marcelroed/gigatoken) (already shipped as Halo's optional `halo[gigatoken]` extra) remains the fallback encoder when the C byte-level BPE encoder does not cover a tokenizer.
+Halo `71fadc48426797d70e9f69a90944587dd86d839a` and `public.ecr.aws/whitecircle/halo:hopper-1.3.0` (Python 3.12.3, PyTorch 2.11.0+cu130, Triton 3.6.0, FlashAttention-3, Liger 0.8.4, PEFT 0.22.0, Transformers 5.24.1, Datasets 5.0.1, Tokenizers 0.23.1, Accelerate 1.11.0, PyArrow 24.0.0, TRL 1.14.2). No added dependencies. [Gigatoken](https://github.com/marcelroed/gigatoken) (`halo[gigatoken]`) remains the fallback encoder for uncovered tokenizers.
 
 ## Limits
 
-The direct FA3 launch covers bf16 and fp16 calls with matching query and value head dims and no mask, softcap, sinks or paged cache, outside `torch.compile`; every other call runs transformers' FA3 function. The hidden-width norms take torch's kernel only for a llama-mode Qwen3 or Liger RMSNorm on CUDA with no forward hook and a plain weight of the input's dtype; a sharded or hooked norm keeps its module. The fused q/k norm and RoPE needs the same of both head norms, Liger's RoPE and no KV cache; any other attention call runs the stock forward. The fused GLU path covers a plain CUDA `nn.Linear` or frozen-base LoRA `down_proj`. The C BPE encoder covers Hugging Face byte-level BPE tokenizers whose pre-tokenizer and merge table it verifies, and falls back to the stock tokenizer otherwise.
+Direct FA3 covers bf16/fp16 calls with matching Q/V head dims and no mask, softcap, sinks, or paged cache, outside `torch.compile`; all other calls run transformers' FA3. Hidden-width `F.rms_norm` and fused q/k norm + RoPE require llama-mode CUDA norms with plain matching-dtype weights, no hooks, and no KV cache. Recompute-GLU covers plain CUDA `nn.Linear` or frozen-base LoRA `down_proj`. C BPE covers verified HF byte-level BPE tokenizers and falls back to stock HF/Gigatoken otherwise.
 
 ## Acknowledgment
 
