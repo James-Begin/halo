@@ -6,7 +6,8 @@
 - Model: `meta-models/Muse-Glimmer-30B`
 - Category: `sft-step-time`
 - Reference row: `muse-glimmer-30b-sft-lora-1gpu`
-- Best-use tracks: `modal`
+- Best-use tracks: `modal`, `lovable`
+- Writeup: https://halo-optimization-atlas.lovable.app/opt-meta
 - Team lead: `@James-Begin`
 - Branch of the public fork that holds the final code: `opt-meta-gpu`
 
@@ -56,7 +57,7 @@ The submitted tip adds only this page, the manifest and `competition/results/res
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
 ```
 
-Needs one NVIDIA H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one launch takes about a minute.
+Needs one NVIDIA H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one launch takes about a minute warm (~9 minutes cold with 30B model download).
 
 ## Platforms used
 
@@ -64,6 +65,7 @@ Needs one NVIDIA H100 on `public.ecr.aws/whitecircle/halo:hopper-1.3.0`; one lau
 - Google Cloud Compute Engine: one spot `n2-standard-16` ran the full `pytest -m cpu` suite of the submitted code in the same image.
 - Modal Sandboxes and Volume v2: ran H200 Triton microbenchmarks for coalesced `Philox4x-7r` dropout and fused GLU-down backward, exact-mask fp32 parity tests with max error at or below 2.24e-07, memory calibration previews, and the earlier 3-repeat H200 benchmark, about 3.7 GPU-hours and $17 of Modal credits in all.
 - HuggingFace Jobs: ran earlier H200 development sweeps and `cpu-upgrade` `ruff` and `pytest -m cpu` runs.
+- Lovable: built and hosts the public interactive writeup, Muse-Glimmer-30B architecture schematic, and annotated diff viewer at https://halo-optimization-atlas.lovable.app/opt-meta (source: https://github.com/James-Begin/halo-systems-explorer).
 
 ## What it builds on
 
