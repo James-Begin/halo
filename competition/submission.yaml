@@ -28,7 +28,7 @@ track: "opt-hf"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: ["modal"]
+partner_tracks: ["modal", "lovable"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Cut Qwen3-4B full fine-tuning's host time with a direct FA3 launch, fused norms and a chunked output head"
@@ -43,7 +43,8 @@ description: >-
   way (halo/kernels/qk_norm_rope.py), and recomputes the SwiGLU activation in down_proj's backward instead of saving
   it; (3) big-chunk fused linear cross-entropy over
   supervised tokens only, reading lm_head once per chunk with no [batch, seq, vocab] logits; and (4) AdamWBF16's
-  multi-tensor launch on sm_90 with the clip coefficient folded into the step. Gradient checkpointing runs as the row
+  multi-tensor launch on sm_90 with the clip coefficient folded into the step, plus flattened per-step
+  module/parameter walks (halo/trainers/loop/module_walks.py). Gradient checkpointing runs as the row
   configures it (off); the branch's selective checkpointing is opt-in (HALO_SELECTIVE_GC=1) and was off for every
   measurement. The same branch carries a C byte-level BPE encoder, a C document packer and a streaming Parquet reader
   for the 16-CPU data-processing and tokenization rows, with bit-identical token IDs and batch digests.
@@ -70,7 +71,7 @@ run:
   config: "scripts/benchmarks/reference/configs/qwen3-4b-sft-1gpu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H100"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 2        # how long the command takes on that hardware
+  minutes: 5        # how long the command takes on that hardware (cold cache incl. download)
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -181,8 +182,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal Sandboxes ran earlier 3-repeat 16-CPU data-processing and tokenization benchmarks, Triton kernel microbenchmarks and H200 development runs (including an earlier H200 record of the LoRA row) on public.ecr.aws/whitecircle/halo:hopper-1.3.0 with Volume v2 caching. The submitted H100 numbers come from a Google Cloud a3-highgpu-1g and the submitted CPU numbers from an AWS c7a.8xlarge. HuggingFace Jobs ran earlier H200 development runs and CPU pytest suites."
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal Sandboxes ran earlier 3-repeat 16-CPU data-processing and tokenization benchmarks, Triton kernel microbenchmarks and H200 development runs (including an earlier H200 record of the LoRA row) on public.ecr.aws/whitecircle/halo:hopper-1.3.0 with Volume v2 caching. The submitted H100 numbers come from a Google Cloud a3-highgpu-1g and the submitted CPU numbers from an AWS c7a.8xlarge. HuggingFace Jobs ran earlier H200 development runs and CPU pytest suites. Lovable built and hosts the public interactive architecture explorer, benchmark dashboard, and annotated diff viewer (https://halo-optimization-atlas.lovable.app/opt-hf, source at https://github.com/James-Begin/halo-systems-explorer)."
+  url: "https://halo-optimization-atlas.lovable.app/opt-hf"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -199,7 +200,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -210,15 +211,15 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+builds_on: ["https://github.com/marcelroed/gigatoken"]
+writeup: "https://halo-optimization-atlas.lovable.app/opt-hf"
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json", "competition/results/data-processing-result.json", "competition/results/tokenization-result.json"]
 agents: [{name: "Antigravity", model: "Gemini 4"}, {name: "Antigravity", model: "Claude Opus 5.5"}, {name: "Claude Code", model: "Claude Opus 5.5"}]
-notes: "Measured on 1x NVIDIA H100 80GB HBM3 (Google Cloud a3-highgpu-1g) in a judge-style container (read-only root, clone and model cache, --network none) with public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48 at head 5dc5aa4b. All 7 points both sides fit passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 1.1355x, +13.55%, 7/7 outside noise, 398/398 optimizer updates matched); 1.517x at seq 1k batch 1, where the host sets the step time. The base runs out of memory from seq 16k up on 80 GB; the head fits 16k (not counted). CPU rows (16 pinned AMD EPYC 9R14 CPUs on an AWS c7a.8xlarge, read-only root and tmpfs /tmp, head 5dc5aa4b): data-processing 67.28x and tokenization 16.01x with bit-identical batch digests."
+notes: "Measured on 1x NVIDIA H100 80GB HBM3 (Google Cloud a3-highgpu-1g) in a judge-style container (read-only root, clone and model cache, --network none) with public.ecr.aws/whitecircle/halo:hopper-1.3.0 against base 71fadc48 at head e43bcbb5. All 7 points both sides fit passed all 7 reference-kit checks across 3 interleaved repeats (geometric mean 1.1355x, +13.55%, 7/7 outside noise, 398/398 optimizer updates matched); 1.500x at seq 1k batch 1 and 1.210x at seq 2k batch 1, where the host sets the step time. The base runs out of memory from seq 16k up on 80 GB; the head fits 16k (not counted). CPU rows (16 pinned AMD EPYC 9R14 CPUs on an AWS c7a.8xlarge, read-only root and tmpfs /tmp, head 5dc5aa4b): data-processing 67.28x and tokenization 16.01x with bit-identical batch digests."
 limitations: "The direct FA3 launch covers bf16/fp16 calls with matching query and value head dims and no mask, softcap, sinks or paged cache, outside torch.compile; every other call runs transformers' FA3 function. The hidden-width norms take torch's kernel only for a Qwen3 or Liger RMSNorm on CUDA with no forward hook and a plain weight of the input's dtype; the fused q/k norm and RoPE needs the same of both head norms, Liger's RoPE and no KV cache, and any other attention call runs the stock forward. The fused GLU path covers a plain CUDA nn.Linear or frozen-base LoRA down_proj. The C BPE encoder covers Hugging Face byte-level BPE tokenizers whose pre-tokenizer and merge table it verifies, and falls back to the stock tokenizer otherwise."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
