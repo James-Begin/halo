@@ -28,7 +28,7 @@ track: "opt-gpt-oss"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["lovable"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Stream packed raw text from Parquet to Arrow with C BPE and parallel decode"
@@ -136,8 +136,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Lovable built and hosts the public interactive writeup, data-pipeline schematic, benchmark suite, and annotated diff viewer (https://halo-optimization-atlas.lovable.app/opt-gpt-oss, source at https://github.com/James-Begin/halo-systems-explorer)."
+  url: "https://halo-optimization-atlas.lovable.app/opt-gpt-oss"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -154,7 +154,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -166,14 +166,14 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: ["https://github.com/marcelroed/gigatoken"]       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: "https://huggingface.co/spaces/JamesBegin/halo-raw-text-bakes"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://halo-optimization-atlas.lovable.app/opt-gpt-oss"
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: ["competition/results/result.json", "competition/results/tokenization-result.json"]       # paths with logs, traces or profiles
 agents: [{name: "omp", model: "litellm/bedrock-mantle-gpt-6-2-astra-1m"}, {name: "Codex", model: "GPT-6"}, {name: "Claude Code", model: "claude-opus-5-5"}, {name: "Antigravity", model: "Gemini 4"}]
-notes: "CPU only (run.hardware left empty per FAQ). Measured on AMD EPYC 9R14 (AWS c7a.8xlarge, 16 pinned CPUs) and verified on Intel Xeon Platinum 8488C (AWS c7i.8xlarge, 16 pinned CPUs): Intel gpt-oss-20b-data-processing-cpu16 3460.8 -> 195312.5 rows/s (56.44x, 3-repeat, exact digest match); Intel gpt-oss-20b-tokenization-cpu16 3835337.0 -> 39943028.3 tok/s (10.41x, 1-repeat, exact digest match). On AMD c7a.8xlarge (3 repeats), gpt-oss-20b-tokenization-cpu16 ran 3727460.0 -> 49566997.7 tok/s (gain 13.2978). The identical codebase accelerates all 8 kit models (51.19x to 67.68x across all 8 data-processing-cpu16 rows and 8.48x to 15.54x across all 8 tokenization-cpu16 rows on AMD c7a; 44.27x to 56.44x and 7.54x to 12.14x on Intel c7i). Verified 0 token-ID mismatches against Hugging Face AutoTokenizer across all 1,112,064 non-surrogate Unicode code points plus torture strings on all 8 kit models, and 108/108 hidden edge-case checks (code, multilingual, math, 5 MB docs, null/empty rows, indexed datasets, max_length 1/2/7, 1/4/8/16 workers, 11 Parquet layouts) matching base 71fadc48 bit-for-bit."
+notes: "CPU only (run.hardware left empty per FAQ). Measured on AMD EPYC 9R14 (AWS c7a.8xlarge, 16 pinned CPUs) and verified on Intel Xeon Platinum 8488C (AWS c7i.8xlarge, 16 pinned CPUs): Intel gpt-oss-20b-data-processing-cpu16 3460.8 -> 195312.5 rows/s (56.44x, 3-repeat, exact digest match); Intel gpt-oss-20b-tokenization-cpu16 3835337.0 -> 39943028.3 tok/s (10.41x, 1-repeat, exact digest match). On AMD c7a.8xlarge (3 repeats), gpt-oss-20b-tokenization-cpu16 ran 3727460.0 -> 49566997.7 tok/s (gain 13.2978). The identical codebase accelerates all 8 kit models (50.36x to 67.68x across all 8 data-processing-cpu16 rows and 8.48x to 15.54x across all 8 tokenization-cpu16 rows on AMD c7a; 44.27x to 56.44x and 7.54x to 12.14x on Intel c7i). Verified 0 token-ID mismatches against Hugging Face AutoTokenizer across all 1,112,064 non-surrogate Unicode code points plus torture strings on all 8 kit models, and 108/108 hidden edge-case checks (code, multilingual, math, 5 MB docs, null/empty rows, indexed datasets, max_length 1/2/7, 1/4/8/16 workers, 11 Parquet layouts) matching base 71fadc48 bit-for-bit."
 limitations: "Streaming packed bakes apply to packed raw text from a single local Parquet file with no test split; batched C tokenization applies to raw-text tokenize_dataset for covered byte-level and SentencePiece BPE tokenizers. Other tokenizers, chat/VLM modes, multi-file globs, and hosts without a C compiler fall back to Gigatoken or Hugging Face."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
