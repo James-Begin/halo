@@ -1,51 +1,30 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: opt-gpt-oss
-- Model: openai/gpt-oss-20b
-- Category: data-processing
-- Reference row: gpt-oss-20b-data-processing-cpu16
-- Best-use tracks: lovable
+- Track: `opt-gpt-oss`
+- Model: `openai/gpt-oss-20b`
+- Category: `data-processing`
+- Reference row: `gpt-oss-20b-data-processing-cpu16`
+- Best-use tracks: `lovable`
 - Writeup: https://halo-optimization-atlas.lovable.app/opt-gpt-oss
-- Team lead: @James-Begin
-- Branch of the public fork that holds the final code: opt-gpt-oss-next
+- Team lead: `@James-Begin`
+- Branch of the public fork that holds the final code: `opt-gpt-oss-next`
 
-## What changed and why
+## What changed
 
-A packed raw-text bake of a local Parquet string column now streams directly from Parquet to Arrow without a `datasets`
-map, in `halo/data/preprocessed/parquet_text.py`. Independent groups of Parquet pages, or runs of row groups, decode in
-parallel via `halo/data/sources/parquet_pages.py`.
-
-Each kit model's `tokenizer.json`, including this track's o200k byte-level BPE, loads into Halo's C byte-level BPE encoder
-in `halo/model_loading/byte_level_bpe.py` and `csrc/byte_level_bpe.c`. `LaunchLibrary` compiles the C source at import
-in a background child after generating `unicode_classes.h` from the installed `tokenizers` package. A second child
-process checks token IDs against Hugging Face Tokenizers on a trimmed merge table before publish in
-`halo/model_loading/tokenizer_file.py`.
-
-A C best-fit-decreasing packer in `halo/data/pipeline/document_packing.py` and `csrc/document_packing.c` writes packed
-Arrow batches in source order directly as the final artifact. Standalone raw-text `tokenize_dataset` and plain local
-Parquet `load_input_dataset` reuse the same C encoder and parallel page reader. `HALO_RAW_TEXT_GIGATOKEN=1` enables
-this path.
+- `halo/data/preprocessed/parquet_text.py` & `halo/data/sources/parquet_pages.py`: streams a local Parquet string column straight to packed Arrow shards without a `datasets.map` round-trip, decoding independent page windows or row-group runs in parallel.
+- `halo/model_loading/byte_level_bpe.py`, `halo/model_loading/csrc/byte_level_bpe.c`, & `halo/model_loading/tokenizer_file.py`: loads `tokenizer.json` (o200k byte-level BPE) into Halo's C BPE encoder. `LaunchLibrary` compiles the C source at import in a background child with `unicode_classes.h` generated from the installed `tokenizers` package; a second child verifies token IDs against Hugging Face Tokenizers before publish.
+- `halo/data/pipeline/document_packing.py` & `halo/data/pipeline/csrc/document_packing.c`: 93-line C best-fit-decreasing packer writing packed Arrow batches in source order. Standalone raw-text `tokenize_dataset` and local Parquet `load_input_dataset` reuse the same C encoder and page reader (`HALO_RAW_TEXT_GIGATOKEN=1`).
 
 ## Result
 
-Rows per second over the pinned FineWeb-Edu sample with 4,096-token BFD packing on 16 pinned CPUs, CPU only, 3
-interleaved cold repeats per side after one discarded warm-up, deterministic with no seed, against base `71fadc48`:
+Pinned FineWeb-Edu sample, 4,096-token BFD packing, 16 pinned CPUs, CPU only, 3 interleaved cold repeats + 1 warm-up per side, deterministic (no seed), base `71fadc48`:
 
-- AMD EPYC 9R14 on AWS `c7a.8xlarge`: 3286.3 rows/s on base, 214592.3 rows/s with the change, gain 65.2983. Every kit
-  check passed: `inputs`, `batch_digests`, `cold_launches`, and `whole_launch`.
-- Intel Xeon Platinum 8488C on AWS `c7i.8xlarge`, 3-repeat: 3460.8 rows/s on base, 195312.5 rows/s with the change,
-  56.44x gain, exact batch digest match.
-- Companion tokenization row `gpt-oss-20b-tokenization-cpu16`: 3727460.0 to 49566997.7 tok/s, gain 13.2978 across 3 repeats on AMD `c7a.8xlarge`;
-  3835337.0 to 39943028.3 tok/s, 10.41x gain, 1-repeat on Intel `c7i.8xlarge`.
-- Across all 8 kit models on this codebase: 50.36x to 67.68x on `data-processing-cpu16` and 8.48x to 15.54x on
-  `tokenization-cpu16` on AMD `c7a`, and 44.27x to 56.44x and 7.54x to 12.14x on Intel `c7i`. Audits found 0 token-ID
-  mismatches across all 1,112,064 non-surrogate Unicode code points and 108/108 hidden edge-case checks matching base
-  `71fadc48`.
+- **AMD EPYC 9R14 (AWS `c7a.8xlarge`):** 3,286.3 -> 214,592.3 rows/s (65.2983x). Passed `inputs`, `batch_digests`, `cold_launches`, and `whole_launch`.
+- **Intel Xeon Platinum 8488C (AWS `c7i.8xlarge`):** 3,460.8 -> 195,312.5 rows/s (56.44x, 3 repeats), exact digest match.
+- **Tokenization (`gpt-oss-20b-tokenization-cpu16`):** AMD `c7a` 3,727,460.0 -> 49,566,997.7 tok/s (13.2978x, 3 repeats); Intel `c7i` 3,835,337.0 -> 39,943,028.3 tok/s (10.41x, 1 repeat).
+- **8-model parity:** 50.36x to 67.68x (`data-processing-cpu16`) and 8.48x to 15.54x (`tokenization-cpu16`) on AMD `c7a` (44.27x to 56.44x and 7.54x to 12.14x on Intel `c7i`); 0 token-ID mismatches across all 1,112,064 non-surrogate Unicode code points and 108/108 edge-case checks vs. base `71fadc48`.
 
 ## How to reproduce
 
@@ -53,29 +32,22 @@ interleaved cold repeats per side after one discarded warm-up, deterministic wit
 HALO_RAW_TEXT_GIGATOKEN=1 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-data-processing-cpu16
 ```
 
-Runs on 16 CPUs with no GPU; about 1 minute from an empty cache, download included.
+16 CPUs, no GPU; ~1 min from empty cache including download.
 
 ## Platforms used
 
-- AWS EC2 `c7a.8xlarge` (16 pinned AMD EPYC 9R14 CPUs): ran the submitted 3-repeat `compare.py run` data-processing and tokenization benchmarks, the 8-model verification sweep, and the Unicode/edge-case parity audits.
-- AWS EC2 `c7i.8xlarge` (16 pinned Intel Xeon Platinum 8488C CPUs): ran cross-architecture Intel verification benchmarks.
-- Lovable: built and hosts the public interactive writeup, gpt-oss-20b CPU data-pipeline schematic, and annotated diff viewer at https://halo-optimization-atlas.lovable.app/opt-gpt-oss (source: https://github.com/James-Begin/halo-systems-explorer).
+- AWS EC2 `c7a.8xlarge` (16 pinned AMD EPYC 9R14 CPUs): submitted 3-repeat `compare.py run` data-processing and tokenization benchmarks, 8-model sweep, and Unicode/edge-case audits.
+- AWS EC2 `c7i.8xlarge` (16 pinned Intel Xeon Platinum 8488C CPUs): Intel cross-architecture verification runs.
+- Lovable: hosts the public writeup and source viewer at https://halo-optimization-atlas.lovable.app/opt-gpt-oss (repo: https://github.com/James-Begin/halo-systems-explorer).
 
 ## What it builds on
 
-[Gigatoken](https://github.com/marcelroed/gigatoken), the optional `halo[gigatoken]` extra already shipped by Halo, is
-the fallback encoder when Halo's C encoder does not cover a tokenizer or no C compiler is present. The streaming
-Parquet reader, parallel page decoder, dynamic Unicode class generator, C BPE encoder, direct tokenizer load with
-deferred check, C BFD packer, raw-text Arrow tokenizer, and artifact reuse are this work.
+[Gigatoken](https://github.com/marcelroed/gigatoken) (`halo[gigatoken]`) is the fallback encoder when the C encoder does not cover a tokenizer or no C compiler is available. The streaming Parquet reader, parallel page decoder, dynamic Unicode table generator, C BPE encoder, deferred parity check, C BFD packer, and Arrow writer are new work.
 
 ## Limits
 
-Streaming packed bakes apply to packed raw text from a single local Parquet file with no test split. Batched C
-tokenization applies to raw-text `tokenize_dataset` for covered byte-level and SentencePiece BPE tokenizers. All other
-configurations fall back to Gigatoken or Hugging Face.
+Streaming packed bakes cover packed raw text from one local Parquet file with no test split. Batched C tokenization covers raw-text `tokenize_dataset` for supported byte-level and SentencePiece BPE tokenizers. All other cases fall back to Gigatoken or Hugging Face.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: @James-Begin, 2026-12-01
+- Rules read and accepted by: `@James-Begin`, 2026-12-01
